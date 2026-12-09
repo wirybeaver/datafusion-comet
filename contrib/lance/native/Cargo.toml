@@ -28,5 +28,8 @@ license = "Apache-2.0"
 crate-type = ["rlib"]
 
 [dependencies]
-datafusion = { version = "55.0.0", default-features = false }
+datafusion = { version = "55.2.0", default-features = false }
 datafusion-comet-proto = { path = "../../../native/proto" }
+async-stream = "0.3"
+futures = "0.3"
+lance = { version = "=15.0.0", default-features = false, features = ["aws", "azure", "gcp"] }
