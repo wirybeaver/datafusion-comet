@@ -19,47 +19,26 @@
 
 package org.apache.comet.lance
 
-import scala.collection.mutable.ListBuffer
-
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
-import org.apache.spark.sql.comet.CometBatchScanExec
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.LeafExecNode
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-import org.apache.comet.CometSparkSessionExtensions.withFallbackReasons
 import org.apache.comet.rules.CometContribScanMarker
 import org.apache.comet.serde.CometOperatorSerde
 import org.apache.comet.serde.operator.CometLanceNativeScan
 
-object CometLanceSupport {
-
-  def tryTransform(scanExec: BatchScanExec, nativeScanPlan: Object): Option[SparkPlan] = {
-    val fallbackReasons = new ListBuffer[String]()
-    val schemaSupported =
-      CometBatchScanExec.isSchemaSupported(scanExec.scan.readSchema(), fallbackReasons)
-
-    if (!schemaSupported) {
-      fallbackReasons += s"Schema ${scanExec.scan.readSchema()} is not supported"
-      withFallbackReasons(scanExec, fallbackReasons.toSet)
-      None
-    } else {
-      val marker = LanceScanExec(scanExec, nativeScanPlan)
-      scanExec.logicalLink.foreach(marker.setLogicalLink)
-      Some(marker)
-    }
-  }
-}
-
-case class LanceScanExec(originalPlan: BatchScanExec, nativeScanPlan: Object)
+case class LanceScanExec(originalPlan: BatchScanExec, lancePlan: CometLanceNativeScan.LancePlan)
     extends LeafExecNode
     with CometContribScanMarker {
 
   override def scanHandler: CometOperatorSerde[_ <: SparkPlan] = CometLanceNativeScan
+
+  override def stringArgs: Iterator[Any] = Iterator(originalPlan, lancePlan.common.getScanId)
 
   override def output: Seq[Attribute] = originalPlan.output
 

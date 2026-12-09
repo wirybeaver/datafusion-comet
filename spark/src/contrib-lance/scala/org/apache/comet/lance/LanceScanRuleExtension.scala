@@ -19,10 +19,6 @@
 
 package org.apache.comet.lance
 
-import java.util.{Optional => JOptional}
-
-import scala.util.control.NonFatal
-
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
@@ -30,18 +26,16 @@ import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.comet.CometConf
 import org.apache.comet.CometSparkSessionExtensions.withFallbackReason
 import org.apache.comet.rules.CometScanContrib
+import org.apache.comet.serde.operator.CometLanceNativeScan
 
 /**
  * `CometScanContrib` implementation for Lance V2 scans.
  *
- * The class is loaded through `ServiceLoader` from the optional contrib-lance profile. It keeps
- * Lance Spark references reflective so building this contrib does not require a lance-spark
- * compile-time dependency.
+ * The class is loaded through `ServiceLoader` from the optional contrib-lance profile. The connector is provided by the Spark application.
  */
 class LanceScanRuleExtension extends CometScanContrib with Logging {
 
   private val LanceScanClassName = "org.lance.spark.read.LanceScan"
-  private val NativeScanPlanMethod = "nativeScanPlan"
 
   override def tryTransformV2(scanExec: BatchScanExec): Option[SparkPlan] = {
     if (scanExec.scan.getClass.getName != LanceScanClassName) {
@@ -49,20 +43,6 @@ class LanceScanRuleExtension extends CometScanContrib with Logging {
     }
 
     Some(tryCreateNativeScan(scanExec).getOrElse(scanExec))
-  }
-
-  private def nativeScanPlan(scan: AnyRef): Option[AnyRef] = {
-    try {
-      val result = scan.getClass
-        .getMethod(NativeScanPlanMethod)
-        .invoke(scan)
-        .asInstanceOf[JOptional[_]]
-      if (result.isPresent) Some(result.get().asInstanceOf[AnyRef]) else None
-    } catch {
-      case NonFatal(e) =>
-        logWarning(s"Native Lance scan disabled because $NativeScanPlanMethod() failed", e)
-        None
-    }
   }
 
   private def tryCreateNativeScan(scanExec: BatchScanExec): Option[SparkPlan] = {
@@ -86,16 +66,19 @@ class LanceScanRuleExtension extends CometScanContrib with Logging {
       return None
     }
 
-    val nativePlan = nativeScanPlan(scanExec.scan.asInstanceOf[AnyRef]) match {
-      case Some(plan) => plan
-      case None =>
-        withFallbackReason(
-          scanExec,
-          s"Native Lance scan disabled because $LanceScanClassName.$NativeScanPlanMethod() " +
-            "is not available")
-        return None
+    if (scanExec.keyGroupedPartitioning.nonEmpty || scanExec.outputOrdering.nonEmpty) {
+      withFallbackReason(scanExec, "Native Lance scan cannot preserve grouped or ordered output")
+      return None
     }
 
-    CometLanceSupport.tryTransform(scanExec, nativePlan)
+    CometLanceNativeScan.readPlan(scanExec) match {
+      case Right(plan) =>
+        val marker = LanceScanExec(scanExec, plan)
+        scanExec.logicalLink.foreach(marker.setLogicalLink)
+        Some(marker)
+      case Left(reason) =>
+        withFallbackReason(scanExec, reason)
+        None
+    }
   }
 }

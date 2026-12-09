@@ -22,7 +22,12 @@ package org.apache.comet.serde.operator
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.comet.{CometLanceNativeScanExec, CometNativeExec, SerializedPlan}
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
+import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, StructField}
+
+import org.lance.spark.LanceRuntime
+import org.lance.spark.read.LanceInputPartition
+import org.lance.spark.utils.BlobUtils
 
 import org.apache.comet.{CometConf, ConfigEntry}
 import org.apache.comet.lance.LanceScanExec
@@ -33,22 +38,62 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
 
   val LanceScanTypeUrl = "type.googleapis.com/comet.contrib.lance.LanceScan"
 
-  case class LanceNativeScanSplitDescriptor(partitionIndex: Int, fragmentIds: Seq[Int])
+  case class LancePlan(common: OperatorOuterClass.LanceScanCommon, fragments: Seq[Seq[Int]])
 
-  case class LanceNativeScanDescriptor(
-      descriptorVersion: Int,
-      scanId: String,
-      datasetUri: String,
-      resolvedVersion: Long,
-      storageOptions: Map[String, String],
-      requiredSchema: StructType,
-      projectedSchema: StructType,
-      filterSql: Option[String],
-      limit: Option[Long],
-      offset: Option[Long],
-      batchSize: Int,
-      nativeScanPlanClass: String,
-      splits: Seq[LanceNativeScanSplitDescriptor])
+  private val virtualColumns = Set(
+    "_fragid", "_rowid", "_rowaddr", "_score", "_row_created_at_version", "_row_last_updated_at_version")
+
+  private def supportedColumn(field: StructField): Boolean = {
+    if (virtualColumns(field.name) || field.name.contains(".") ||
+        field.name.endsWith("__blob_pos") || field.name.endsWith("__blob_size") ||
+        BlobUtils.isBlobReadColumn(field)) {
+      return false
+    }
+    field.dataType match {
+      case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType |
+          DoubleType | StringType | BinaryType => true
+      case _ => false
+    }
+  }
+
+  def readPlan(scan: BatchScanExec): Either[String, LancePlan] = {
+    val schema = scan.scan.readSchema()
+    if (schema.isEmpty || !schema.fields.forall(supportedColumn)) {
+      return Left("unsupported Lance projection")
+    }
+
+    val inputs = scan.inputPartitions
+    if (inputs.isEmpty || !inputs.forall(_.isInstanceOf[LanceInputPartition])) {
+      return Left("expected ordinary Lance input partitions")
+    }
+    val partitions = inputs.map(_.asInstanceOf[LanceInputPartition])
+    // LanceScan creates every partition from the same pinned options and pushdowns.
+    val first = partitions.head
+    val opts = first.getReadOptions
+    val ref = opts.getRef
+    if (ref == null || !ref.isMain || ref.getVersionNumber.isEmpty)
+      return Left("Lance scan requires a pinned main-branch snapshot")
+    if (first.getPushedAggregation.isPresent || first.getTopNSortOrders.isPresent ||
+        opts.getFullTextQuery != null || !opts.isUseScalarIndex)
+      return Left("unsupported Lance scan options")
+    if (first.getNamespaceImpl != null && opts.isExecutorCredentialRefresh &&
+        LanceRuntime.useNamespaceOnWorkers(first.getNamespaceImpl))
+      return Left("Lance scan requires executor credential refresh")
+
+    val common = OperatorOuterClass.LanceScanCommon.newBuilder()
+      .setScanId(first.getScanId)
+      .setDatasetUri(opts.getDatasetUri)
+      .setResolvedVersion(ref.getVersionNumber.get)
+      .setBatchSize(opts.getBatchSize)
+      .putAllStorageOptions(LanceRuntime.mergeStorageOptions(
+        opts.getStorageOptions, first.getInitialStorageOptions))
+      .addAllProjectedSchema(schema2Proto(schema.fields.toIndexedSeq).asJava)
+    first.getWhereCondition.ifPresent(sql => common.setFilterSql(sql))
+    first.getLimit.ifPresent(n => common.setLimit(n.longValue()))
+    first.getOffset.ifPresent(n => common.setOffset(n.longValue()))
+    Right(LancePlan(common.build(), partitions.map(_.getLanceSplit.getFragments.asScala
+      .iterator.map(_.intValue()).toVector)))
+  }
 
   override def enabledConfig: Option[ConfigEntry[Boolean]] =
     Some(CometConf.COMET_LANCE_NATIVE_ENABLED)
@@ -59,10 +104,10 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
       scanExec: LanceScanExec,
       builder: Operator.Builder,
       childOp: Operator*): Option[Operator] = {
-    val descriptor = descriptorFromNativePlan(scanExec.nativeScanPlan)
+    val descriptor = scanExec.lancePlan
     val lanceScan = OperatorOuterClass.LanceScan
       .newBuilder()
-      .setCommon(commonFromDescriptor(descriptor))
+      .setCommon(descriptor.common)
       .build()
     val contribScan = OperatorOuterClass.ContribScan
       .newBuilder()
@@ -74,7 +119,7 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
   }
 
   override def createExec(nativeOp: Operator, op: LanceScanExec): CometNativeExec = {
-    val descriptor = descriptorFromNativePlan(op.nativeScanPlan)
+    val descriptor = op.lancePlan
     val scan = op.originalPlan
     val exec = CometLanceNativeScanExec(
       nativeOp,
@@ -87,115 +132,11 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
     exec
   }
 
-  def serializePartitions(descriptor: LanceNativeScanDescriptor): (Array[Byte], Array[Array[Byte]]) =
-    (
-      commonFromDescriptor(descriptor).toByteArray,
-      descriptor.splits.map { split =>
-        val partition = OperatorOuterClass.LanceScanPartition
-          .newBuilder()
-          .setPartitionIndex(split.partitionIndex)
-          .addAllFragmentIds(split.fragmentIds.map(Int.box).asJava)
-          .build()
-
-        OperatorOuterClass.LanceScan
-          .newBuilder()
-          .setPartition(partition)
-          .build()
-          .toByteArray
-      }.toArray)
-
-  private[comet] def serializeNativePlan(
-      nativeScanPlan: Object): (Array[Byte], Array[Array[Byte]]) =
-    serializePartitions(descriptorFromNativePlan(nativeScanPlan))
-
-  private def descriptorFromNativePlan(
-      nativeScanPlan: Object): LanceNativeScanDescriptor = {
-    def invoke(methodName: String): AnyRef =
-      nativeScanPlan.getClass.getMethod(methodName).invoke(nativeScanPlan)
-
-    def int(methodName: String): Int =
-      invoke(methodName).asInstanceOf[java.lang.Number].intValue()
-
-    def long(methodName: String): Long =
-      invoke(methodName).asInstanceOf[java.lang.Number].longValue()
-
-    def optionalString(hasMethod: String, valueMethod: String): Option[String] =
-      if (invoke(hasMethod).asInstanceOf[java.lang.Boolean].booleanValue()) {
-        Some(invoke(valueMethod).asInstanceOf[String])
-      } else None
-
-    def optionalLong(hasMethod: String, valueMethod: String): Option[Long] =
-      if (invoke(hasMethod).asInstanceOf[java.lang.Boolean].booleanValue()) {
-        Some(long(valueMethod))
-      } else None
-
-    val requiredSchema =
-      DataType
-        .fromJson(invoke("getSparkReadSchemaJson").asInstanceOf[String])
-        .asInstanceOf[StructType]
-    val projectedSchema =
-      DataType
-        .fromJson(invoke("getProjectedReadSchemaJson").asInstanceOf[String])
-        .asInstanceOf[StructType]
-    val storageOptions = invoke("getStorageOptions")
-      .asInstanceOf[java.util.Map[String, String]]
-      .asScala
-      .toMap
-    val splits = invoke("getSplits")
-      .asInstanceOf[java.lang.Iterable[Object]]
-      .asScala
-      .map { split =>
-        val splitClass = split.getClass
-        val fragmentIds = splitClass
-          .getMethod("getFragmentIds")
-          .invoke(split)
-          .asInstanceOf[java.lang.Iterable[java.lang.Number]]
-          .asScala
-          .map(_.intValue())
-          .toSeq
-        LanceNativeScanSplitDescriptor(
-          splitClass
-            .getMethod("getSplitIndex")
-            .invoke(split)
-            .asInstanceOf[java.lang.Number]
-            .intValue(),
-          fragmentIds)
-      }
-      .toSeq
-
-    LanceNativeScanDescriptor(
-      descriptorVersion = int("getDescriptorVersion"),
-      scanId = invoke("getScanId").asInstanceOf[String],
-      datasetUri = invoke("getDatasetUri").asInstanceOf[String],
-      resolvedVersion = long("getResolvedVersion"),
-      storageOptions = storageOptions,
-      requiredSchema = requiredSchema,
-      projectedSchema = projectedSchema,
-      filterSql = optionalString("hasPushedFilterSql", "getPushedFilterSql"),
-      limit = optionalLong("hasLimit", "getLimit"),
-      offset = optionalLong("hasOffset", "getOffset"),
-      batchSize = int("getBatchSize"),
-      nativeScanPlanClass = nativeScanPlan.getClass.getName,
-      splits = splits)
-  }
-
-  private def commonFromDescriptor(
-      descriptor: LanceNativeScanDescriptor): OperatorOuterClass.LanceScanCommon = {
-    val commonBuilder = OperatorOuterClass.LanceScanCommon
-      .newBuilder()
-      .setScanId(descriptor.scanId)
-      .setNativeScanPlanClass(descriptor.nativeScanPlanClass)
-      .setDatasetUri(descriptor.datasetUri)
-      .setResolvedVersion(descriptor.resolvedVersion)
-      .putAllStorageOptions(descriptor.storageOptions.asJava)
-      .addAllRequiredSchema(schema2Proto(descriptor.requiredSchema.fields.toIndexedSeq).asJava)
-      .addAllProjectedSchema(schema2Proto(descriptor.projectedSchema.fields.toIndexedSeq).asJava)
-      .setBatchSize(descriptor.batchSize)
-      .setDescriptorVersion(descriptor.descriptorVersion)
-
-    descriptor.filterSql.foreach(commonBuilder.setFilterSql)
-    descriptor.limit.foreach(commonBuilder.setLimit)
-    descriptor.offset.foreach(commonBuilder.setOffset)
-    commonBuilder.build()
-  }
+  def serializePartitions(plan: LancePlan): Array[Array[Byte]] =
+    plan.fragments.iterator.zipWithIndex.map { case (ids, index) =>
+      val partition = OperatorOuterClass.LanceScanPartition.newBuilder()
+        .setPartitionIndex(index)
+        .addAllFragmentIds(ids.map(Int.box).asJava)
+      OperatorOuterClass.LanceScan.newBuilder().setPartition(partition).build().toByteArray
+    }.toArray
 }

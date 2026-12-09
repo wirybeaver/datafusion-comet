@@ -32,7 +32,7 @@ import com.google.common.base.Objects
 
 import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.operator.CometLanceNativeScan
-import org.apache.comet.serde.operator.CometLanceNativeScan.LanceNativeScanDescriptor
+import org.apache.comet.serde.operator.CometLanceNativeScan.LancePlan
 
 case class CometLanceNativeScanExec(
     override val nativeOp: Operator,
@@ -40,7 +40,7 @@ case class CometLanceNativeScanExec(
     runtimeFilters: Seq[Expression],
     @transient originalPlan: BatchScanExec,
     override val serializedPlanOpt: SerializedPlan,
-    lanceDescriptor: LanceNativeScanDescriptor)
+    lanceDescriptor: LancePlan)
     extends CometLeafExec
     with CometScanWithPlanData {
 
@@ -49,17 +49,15 @@ case class CometLanceNativeScanExec(
   override val nodeName: String = "CometLanceNativeScan"
 
   override def sourceKey: String =
-    PlanDataInjector.withPlanId(lanceDescriptor.scanId, nativeOp.getPlanId)
+    PlanDataInjector.withPlanId(lanceDescriptor.common.getScanId, nativeOp.getPlanId)
 
-  @transient private lazy val serializedPartitionData: (Array[Byte], Array[Array[Byte]]) =
+  override def commonData: Array[Byte] = lanceDescriptor.common.toByteArray
+
+  @transient override lazy val perPartitionData: Array[Array[Byte]] =
     CometLanceNativeScan.serializePartitions(lanceDescriptor)
 
-  override def commonData: Array[Byte] = serializedPartitionData._1
-
-  override def perPartitionData: Array[Array[Byte]] = serializedPartitionData._2
-
   override lazy val outputPartitioning: Partitioning =
-    UnknownPartitioning(lanceDescriptor.splits.length)
+    UnknownPartitioning(lanceDescriptor.fragments.length)
 
   override lazy val outputOrdering: Seq[SortOrder] = Nil
 
@@ -110,7 +108,7 @@ case class CometLanceNativeScanExec(
   }
 
   override def stringArgs: Iterator[Any] =
-    Iterator(output, s"$sourceKey, nativeScanPlan=${lanceDescriptor.nativeScanPlanClass}")
+    Iterator(output, sourceKey)
 
   override def equals(obj: Any): Boolean = obj match {
     case other: CometLanceNativeScanExec =>
