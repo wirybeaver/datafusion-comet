@@ -1,3 +1,4 @@
+#
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements.  See the NOTICE file
 # distributed with this work for additional information
@@ -15,18 +16,4 @@
 # specific language governing permissions and limitations
 # under the License.
 
-[package]
-name = "comet-contrib-lance"
-description = "Native Lance scan integration for Apache DataFusion Comet"
-version = "1.3.0"
-edition = "2021"
-rust-version = "1.94"
-publish = false
-license = "Apache-2.0"
-
-[lib]
-crate-type = ["rlib"]
-
-[dependencies]
-datafusion = { version = "55.0.0", default-features = false }
-datafusion-comet-proto = { path = "../../../native/proto" }
+18f71a30d63fc7f7d66d3379d7e69925b03ce72c

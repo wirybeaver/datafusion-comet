@@ -34,7 +34,6 @@ under the License.
   <name>comet-spark</name>
 
   <properties>
-    <comet.arrow.relocation.exclude>org/apache/arrow/c/**</comet.arrow.relocation.exclude>
     <!-- The only published module: the parent pom skips deploying every module -->
     <maven.deploy.skip>false</maven.deploy.skip>
   </properties>
@@ -631,76 +630,6 @@ under the License.
     </profile>
 
     <profile>
-      <id>contrib-lance</id>
-      <properties>
-        <!-- Lance JNI and Comet both load org.apache.arrow.c from the application classpath.
-             Its method signatures must use one Arrow allocator namespace. -->
-        <comet.arrow.relocation.exclude>org/apache/arrow/**</comet.arrow.relocation.exclude>
-      </properties>
-      <dependencies>
-        <dependency>
-          <groupId>org.lance</groupId>
-          <artifactId>lance-spark-${spark.version.short}_${scala.binary.version}</artifactId>
-          <version>0.9.0</version>
-          <scope>provided</scope>
-          <exclusions>
-            <exclusion>
-              <groupId>*</groupId>
-              <artifactId>*</artifactId>
-            </exclusion>
-          </exclusions>
-        </dependency>
-        <dependency>
-          <groupId>org.lance</groupId>
-          <artifactId>lance-core</artifactId>
-          <version>14.0.3</version>
-          <scope>provided</scope>
-          <exclusions>
-            <exclusion>
-              <groupId>*</groupId>
-              <artifactId>*</artifactId>
-            </exclusion>
-          </exclusions>
-        </dependency>
-      </dependencies>
-      <build>
-        <plugins>
-          <plugin>
-            <groupId>org.codehaus.mojo</groupId>
-            <artifactId>build-helper-maven-plugin</artifactId>
-            <executions>
-              <execution>
-                <id>add-contrib-lance-source</id>
-                <phase>generate-sources</phase>
-                <goals>
-                  <goal>add-source</goal>
-                </goals>
-                <configuration>
-                  <sources>
-                    <source>src/contrib-lance/scala</source>
-                  </sources>
-                </configuration>
-              </execution>
-              <execution>
-                <id>add-contrib-lance-resources</id>
-                <phase>generate-resources</phase>
-                <goals>
-                  <goal>add-resource</goal>
-                </goals>
-                <configuration>
-                  <resources>
-                    <resource>
-                      <directory>src/contrib-lance/resources</directory>
-                    </resource>
-                  </resources>
-                </configuration>
-              </execution>
-            </executions>
-          </plugin>
-        </plugins>
-      </build>
-    </profile>
-    <profile>
       <id>generate-docs</id>
       <build>
         <plugins>
@@ -858,7 +787,7 @@ under the License.
                        packages (e.g. Data -> ArrayStreamExporter constructor) and breaks
                        JNI lookups in jni_wrapper.cc that reference these classes by literal
                        name. -->
-                    <exclude>${comet.arrow.relocation.exclude}</exclude>
+                    <exclude>org/apache/arrow/c/**</exclude>
                   </excludes>
                 </relocation>
                 <relocation>
