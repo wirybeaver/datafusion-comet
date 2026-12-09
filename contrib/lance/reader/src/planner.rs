@@ -16,7 +16,7 @@
 // under the License.
 
 use std::fmt::{self, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use datafusion::arrow::array::Float32Array;
 use datafusion::arrow::{
@@ -37,10 +37,31 @@ use datafusion_comet_proto::spark_operator::LanceVectorSearch;
 use datafusion_comet_proto::spark_operator::{LanceScanCommon, LanceScanPartition};
 use futures::TryStreamExt;
 use lance::dataset::{builder::DatasetBuilder, scanner::Scanner, Dataset};
+use lance::session::Session;
 use lance_index::scalar::{
     inverted::query::{MatchQuery, Operator},
     FullTextSearchQuery,
 };
+
+// Spark tasks open the dataset separately. Retain one scan's index and metadata
+// caches across task waves, and keep different snapshots and credentials isolated.
+static LAST_SCAN: Mutex<Option<(LanceScanCommon, Arc<Session>)>> = Mutex::new(None);
+
+fn scan_session(common: &LanceScanCommon) -> Arc<Session> {
+    let mut last = LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((key, session)) = &*last {
+        if key == common {
+            return Arc::clone(session);
+        }
+    }
+    let session = Arc::new(Session::default());
+    *last = Some((common.clone(), Arc::clone(&session)));
+    session
+}
+
+pub fn clear_scan_session() {
+    LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
 
 pub fn plan_lance_scan(
     common: &LanceScanCommon,
@@ -179,6 +200,7 @@ impl ExecutionPlan for LanceScanExec {
         let output = schema.clone();
         let batches = async_stream::try_stream! {
             let dataset = DatasetBuilder::from_uri(&common.dataset_uri)
+                .with_session(scan_session(&common))
                 .with_version(common.resolved_version as u64)
                 .with_storage_options(common.storage_options)
                 .load().await.map_err(lance_error)?;
@@ -234,5 +256,26 @@ impl ExecutionPlan for LanceScanExec {
             }
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(output, batches)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_reuse_respects_storage_options_and_executor_shutdown() {
+        let mut common = LanceScanCommon::default();
+        let first = scan_session(&common);
+        assert!(Arc::ptr_eq(&first, &scan_session(&common)));
+
+        common
+            .storage_options
+            .insert("endpoint".into(), "other".into());
+        let next = scan_session(&common);
+        assert!(!Arc::ptr_eq(&first, &next));
+        clear_scan_session();
+        assert!(!Arc::ptr_eq(&next, &scan_session(&common)));
+        clear_scan_session();
     }
 }
