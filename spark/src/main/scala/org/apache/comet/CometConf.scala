@@ -86,10 +86,7 @@ object CometConf extends ShimCometConf {
 
   val COMET_ENABLED: ConfigEntry[Boolean] = conf("spark.comet.enabled")
     .category(CATEGORY_EXEC)
-    .doc(
-      "Whether to enable Comet extension for Spark. When this is turned on, Spark will use " +
-        "Comet to read Parquet data source. Note that to enable native vectorized execution, " +
-        "both this config and `spark.comet.exec.enabled` need to be enabled.")
+    .doc("Whether to enable Comet extension for Spark.")
     .booleanConf
     .createWithEnvVarOrDefault("ENABLE_COMET", true)
 
@@ -104,8 +101,7 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.write.parquet.enabled")
       .category(CATEGORY_TESTING)
       .doc(
-        "Whether to enable native Parquet write through Comet. When enabled, " +
-          "Comet will intercept Parquet write operations and execute them natively. This " +
+        "Whether to enable native Parquet write through Comet. This " +
           "feature is highly experimental and only partially implemented. It should not " +
           "be used in production.")
       .booleanConf
@@ -116,8 +112,18 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_SCAN)
       .doc(
         "Whether to enable native Iceberg table scan using iceberg-rust. When enabled, " +
-          "Iceberg tables are read directly through native execution, bypassing Spark's " +
+          "Iceberg tables are read directly in Rust, bypassing Spark's " +
           "DataSource V2 API for better performance.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val COMET_ICEBERG_NATIVE_HDFS_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.scan.icebergNative.hdfs.enabled")
+      .category(CATEGORY_SCAN)
+      .doc(
+        "Whether the native Iceberg scan reads tables on HDFS, through iceberg-rust's " +
+          "experimental `hdfs-native` backend. When false, a scan that reads HDFS files falls " +
+          "back to Spark's Iceberg reader, and scans of other storage are unaffected.")
       .booleanConf
       .createWithDefault(true)
 
@@ -125,19 +131,22 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.write.iceberg.splitOperator.enabled")
       .category(CATEGORY_TESTING)
       .doc(
-        "Whether to rewrite Iceberg V2 writes from Spark's combined V2 write/commit operator " +
-          "into Comet's two-operator shape: a file writer exec (inside AQE) and a committer " +
-          "(outside AQE).")
+        "Whether to plan Iceberg writes as Comet's file writer and committer even when " +
+          "`spark.comet.write.iceberg.enabled` is false, so that Iceberg's own writer writes " +
+          "every data file inside Comet's plan. It is also what plans merge-on-read writes on " +
+          "Spark 3.5+ that way. Used by tests to compare the two writers under the same plan.")
       .booleanConf
       .createWithDefault(false)
 
   val COMET_ICEBERG_NATIVE_WRITE_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.write.iceberg.enabled")
-      .category(CATEGORY_TESTING)
-      .doc(
-        "Whether to delegate the executor-side Parquet write to Comet's native (iceberg-rust) " +
-          "writer when the table's properties allow it. Requires " +
-          "`spark.comet.write.iceberg.splitOperator.enabled = true`. Off by default.")
+      .category(CATEGORY_EXEC)
+      .doc("Whether Comet plans Iceberg writes and writes their data files in Rust. When " +
+        "enabled, Comet replaces Spark's combined V2 write operator with a file writer " +
+        "(inside AQE) under a committer (outside AQE), and writes the data files of each " +
+        "eligible write with its native (iceberg-rust) writer. Other writes use Iceberg's own " +
+        "writer, and Iceberg commits every write. Merge-on-read writes keep Spark's operator. " +
+        "When disabled, Spark plans its own V2 write operator.")
       .booleanConf
       .createWithDefault(false)
 
@@ -153,22 +162,83 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.scan.icebergNative.dataFileConcurrencyLimit")
       .category(CATEGORY_SCAN)
       .doc(
-        "The number of Iceberg data files to read concurrently within a single task. " +
-          "Higher values improve throughput for tables with many small files by overlapping " +
-          "I/O latency, but increase memory usage. Values between 2 and 8 are suggested.")
+        "The number of Iceberg data files the native Iceberg scan reads concurrently within " +
+          "a single task. Reading several files at once overlaps the latency of opening each " +
+          "one, which speeds up tables with many small files and high-latency storage such as " +
+          "S3, but each file in flight holds its own buffers, so memory use grows with the " +
+          "limit. When it is above 1, the scan returns batches from different files in no " +
+          "particular order, so rows can come back in a different order than with 1. Set it " +
+          "to 1 to read the files one after another, in the order Spark assigned them. The " +
+          "Iceberg Spark test jobs pin it to 1 through the environment variable, because " +
+          "Iceberg's tests expect file order from queries without an ORDER BY.")
       .intConf
       .checkValue(v => v > 0, "Data file concurrency limit must be positive")
-      .createWithDefault(1)
+      .createWithEnvVarOrDefault("COMET_ICEBERG_DATA_FILE_CONCURRENCY_LIMIT", 2)
+
+  val COMET_ICEBERG_NARROW_TYPE_CHECK_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.scan.icebergNative.narrowTypeCheck.enabled")
+      .category(CATEGORY_SCAN)
+      .doc(
+        "Whether the native Iceberg scan checks a data file's column types before it pushes a " +
+          "range, `IN`, or `!=` filter on an `int`, `long`, or `double` column into the file " +
+          "read. A file can store such a column with a narrower type, for example when it was " +
+          "written before a type promotion or added by `add_files`. For such a file, the scan " +
+          "applies the filter only after reading, because pushing it can drop matching rows. " +
+          "The check decodes the file's Parquet footer one extra time, which takes longer for " +
+          "files with many columns. Disable it only for tables whose data files all store each " +
+          "column with the table's type.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val COMET_ICEBERG_NESTED_SCHEMA_PRUNING_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.scan.icebergNative.nestedSchemaPruning.enabled")
+      .category(CATEGORY_SCAN)
+      .doc(
+        "Whether the native Iceberg scan reads only the nested fields of a struct, list, or map " +
+          "column that Spark's nested schema pruning keeps. When false, it reads every nested " +
+          "field of a projected column and drops the unused ones after decoding.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val COMET_ICEBERG_IO_TIMEOUT: ConfigEntry[Long] =
+    conf("spark.comet.iceberg.ioTimeout")
+      .category(CATEGORY_SCAN)
+      .doc("Timeout for each storage I/O call, such as one read or write, that Comet's native " +
+        "Iceberg scan and write make. Passed to iceberg-rust as `opendal.io-timeout-ms`.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ > 0, "The Iceberg I/O timeout must be positive")
+      .createWithDefault(TimeUnit.SECONDS.toMillis(30))
 
   val COMET_CSV_V2_NATIVE_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.scan.csv.v2.enabled")
       .category(CATEGORY_TESTING)
       .doc(
-        "Whether to use the native Comet V2 CSV reader for improved performance. " +
+        "Whether to use Comet's native V2 CSV reader for improved performance. " +
           "Default: false (uses standard Spark CSV reader) " +
           "Experimental: Performance benefits are workload-dependent.")
       .booleanConf
       .createWithDefault(false)
+
+  val COMET_TEXT_V2_NATIVE_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.scan.text.v2.enabled")
+      .category(CATEGORY_TESTING)
+      .doc(
+        "Whether to use Comet's native V2 text reader (a single " +
+          "'value: string' column). Requires the V2 text source (remove 'text' from " +
+          "spark.sql.sources.useV1SourceList). Default: false. " +
+          "Experimental: Performance benefits are workload-dependent.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_SCAN_TEXT_MAX_FILE_SIZE: ConfigEntry[Long] =
+    conf("spark.comet.scan.text.maxFileSize")
+      .category(CATEGORY_SCAN)
+      .doc("Maximum size of a single text file that the native Text scan will read. The native " +
+        "reader loads each file whole and does not reserve the buffer against the memory pool, " +
+        "so this bounds its peak memory; files larger than this fall back to Spark. The native " +
+        "Text scan targets small lookup tables such as a broadcast join's build side.")
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(64L * 1024 * 1024)
 
   val COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.parquet.rowFilterPushdown.enabled")
@@ -177,46 +247,66 @@ object CometConf extends ShimCometConf {
         "When enabled, the native Parquet reader evaluates pushed filters during decode " +
           "and lazily materializes projected columns for surviving rows (DataFusion's " +
           "pushdown_filters / late-materialization). Format-level pruning (row-group " +
-          "statistics, page index, bloom filters) is independent of this flag and runs " +
-          "whenever Spark's spark.sql.parquet.filterPushdown is enabled. Disabling this " +
-          "flag still lets format-level pruning work; the per-row eval falls back to " +
-          "the CometFilter operator above the scan.")
+          "statistics, page index, bloom filters) runs whenever Spark's " +
+          "spark.sql.parquet.filterPushdown is enabled, except that while this flag is " +
+          "enabled, a pushed filter that compares FLOAT or DOUBLE values does not prune, " +
+          "because the reader must evaluate it with Spark's NaN and signed-zero semantics. " +
+          "Disabling this flag still lets format-level pruning work; the per-row eval falls " +
+          "back to the CometFilter operator above the scan.")
       .booleanConf
       .createWithDefault(false)
+
+  val COMET_PARQUET_PREFETCH_NEXT_FILE_METADATA_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.parquet.prefetchNextFileMetadata.enabled")
+      .category(CATEGORY_PARQUET)
+      .doc(
+        "When enabled, a native Parquet scan that reads several files in one task loads the " +
+          "next file's footer and page index in the background while it reads the current " +
+          "file, so opening the next file doesn't wait for a storage round trip. This helps " +
+          "most when tasks read many small files from high-latency storage such as S3. Scans " +
+          "of encrypted Parquet files never load ahead.")
+      .booleanConf
+      .createWithDefault(true)
 
   val COMET_CONVERT_FROM_PARQUET_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.convert.parquet.enabled")
       .category(CATEGORY_EXEC)
       .doc(
-        "When enabled, data from Spark (non-native) Parquet v1 and v2 scans will be converted to " +
-          "Arrow format.")
+        "Allows Comet to convert the output of eligible Spark V1 and V2 Parquet scans to Arrow.")
       .booleanConf
       .createWithDefault(false)
 
   val COMET_CONVERT_FROM_JSON_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.convert.json.enabled")
       .category(CATEGORY_EXEC)
-      .doc(
-        "When enabled, data from Spark (non-native) JSON v1 and v2 scans will be converted to " +
-          "Arrow format.")
+      .doc("Allows Comet to convert the output of eligible Spark V1 and V2 JSON scans to Arrow.")
       .booleanConf
       .createWithDefault(false)
 
   val COMET_CONVERT_FROM_CSV_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.convert.csv.enabled")
       .category(CATEGORY_EXEC)
+      .doc("Allows Comet to convert the output of eligible Spark V1 and V2 CSV scans to Arrow.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_CONVERT_FROM_TEXT_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.convert.text.enabled")
+      .category(CATEGORY_EXEC)
       .doc(
-        "When enabled, data from Spark (non-native) CSV v1 and v2 scans will be converted to " +
-          "Arrow format.")
+        "Allows Comet to convert the output of eligible Spark V1 and V2 Text scans to Arrow. " +
+          "Arrow strings must be valid UTF-8, so Comet replaces bytes that are " +
+          "not valid UTF-8, for example in a Latin-1 file, with U+FFFD, and results that " +
+          "depend on the original bytes can differ from Spark. Enable this only for Text " +
+          "sources that are UTF-8. See the compatibility guide.")
       .booleanConf
       .createWithDefault(false)
 
   val COMET_CONVERT_FROM_RANGE_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.convert.range.enabled")
       .category(CATEGORY_EXEC)
-      .doc(
-        "When enabled, the rows of `spark.range` and SQL `range()` that Comet does not generate " +
-          "natively (see `spark.comet.exec.range.enabled`) will be converted to Arrow format.")
+      .doc("Allows Comet to convert eligible Spark `range` output to Arrow when Comet does not " +
+        "generate the range in Rust (see `spark.comet.exec.range.enabled`).")
       .booleanConf
       .createWithDefault(false)
 
@@ -224,9 +314,9 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.convert.inMemoryCache.enabled")
       .category(CATEGORY_EXEC)
       .doc(
-        "When enabled, data from in-memory cached tables that Comet's native cache scan does " +
-          "not read (see `spark.comet.exec.inMemoryCache.enabled`), such as tables cached in " +
-          "Spark's default format, will be converted to Arrow format.")
+        "Allows Comet to convert the output of eligible Spark cache scans to Arrow, including " +
+          "scans of tables cached in Spark's default format (see " +
+          "`spark.comet.exec.inMemoryCache.enabled`).")
       .booleanConf
       .createWithDefault(false)
 
@@ -243,21 +333,74 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_EXEC)
       .doc(
         "When enabled, the single row that a query without a FROM clause, such as `SELECT 1`, " +
-          "reads will be converted to Arrow format.")
+          "reads will be converted to Arrow format. The row has no columns, so converting it " +
+          "costs almost nothing, and it lets the operators above it run in Comet.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val COMET_CONVERT_FROM_ROW_DATA_SOURCE_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.convert.rowDataSource.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "When enabled, data from Data Source V1 relations that are not file-based, such as " +
+          "JDBC tables, will be converted to Arrow format. Spark scans these relations with " +
+          "`RowDataSourceScanExec`.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_CONVERT_FROM_TYPED_DATASET_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.convert.typedDataset.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Allows Comet to convert the eligible output of typed Dataset operations, such as " +
+          "`map`, `flatMap`, `mapPartitions` and `groupByKey(...).mapGroups`, to Arrow so " +
+          "that the operators above them can run in Comet. The user function still runs in " +
+          "Spark. This pays off when the operators above do enough work, such as an " +
+          "aggregation over many groups, and can be slower when they are cheap, such as an " +
+          "aggregation over a few groups after a selective filter.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_CONVERT_FROM_SHUFFLE_INPUT_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.convert.shuffleInput.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "When enabled, a shuffle that would use Comet's JVM columnar shuffle because its input " +
+          "comes from a Spark operator converts that input to Arrow format and uses Comet " +
+          "native shuffle instead. This applies only where native shuffle supports the " +
+          "partitioning and Comet can convert all of the input's columns, which rules out " +
+          "calendar intervals. A shuffle that hashes a string or a value computed from a string " +
+          "stays on the JVM columnar shuffle, so that it partitions rows as Spark does.")
       .booleanConf
       .createWithDefault(false)
 
   val COMET_EXEC_ENABLED: ConfigEntry[Boolean] = conf(s"$COMET_EXEC_CONFIG_PREFIX.enabled")
     .category(CATEGORY_EXEC)
-    .doc(
-      "Whether to enable Comet native vectorized execution for Spark. This controls whether " +
-        "Spark should convert operators into their Comet counterparts and execute them in " +
-        "native space. Note: each operator is associated with a separate config in the " +
-        "format of `spark.comet.exec.<operator_name>.enabled` at the moment, and both the " +
-        "config and this need to be turned on, in order for the operator to be executed in " +
-        "native.")
+    .doc("Whether to enable most Comet operators for Spark. Comet shuffle has its own settings.")
     .booleanConf
     .createWithDefault(true)
+
+  val COMET_EXEC_LOCAL_ENABLED: ConfigEntry[Boolean] = conf("spark.comet.exec.local.enabled")
+    .category(CATEGORY_EXEC)
+    .internal()
+    .doc(
+      "Experimental. When the Spark application runs with a local master, run a whole query " +
+        "that Comet runs in Rust without JVM input as one Rust plan in a single " +
+        "Spark task. Other queries use ordinary Comet execution.")
+    .booleanConf
+    .createWithDefault(false)
+
+  val COMET_EXEC_MAKE_DATE_OPERATOR_FALLBACK_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.makeDate.operatorFallback.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Keep affected make_date operators in Spark when Comet, which evaluates whole batches, " +
+          "can evaluate rows that Spark skips. When false, allow Comet operators even if " +
+          "make_date can raise an error on a row Spark would not evaluate. This does not " +
+          "disable expression-level evaluation safeguards or change make_date's invalid-date " +
+          "handling.")
+      .booleanConf
+      .createWithDefault(true)
 
   val COMET_EXEC_PROJECT_ENABLED: ConfigEntry[Boolean] =
     createExecEnabledConfig("project", defaultValue = true)
@@ -279,19 +422,37 @@ object CometConf extends ShimCometConf {
     createExecEnabledConfig("broadcastNestedLoopJoin", defaultValue = true)
   val COMET_EXEC_SORT_MERGE_JOIN_ENABLED: ConfigEntry[Boolean] =
     createExecEnabledConfig("sortMergeJoin", defaultValue = true)
+  val COMET_EXEC_CARTESIAN_PRODUCT_ENABLED: ConfigEntry[Boolean] =
+    createExecEnabledConfig(
+      "cartesianProduct",
+      defaultValue = false,
+      notes = Some(
+        "Opt-in: DataFusion's CrossJoinExec buffers the left input and cannot spill " +
+          "(https://github.com/apache/datafusion/issues/26383). Runs in Comet only without a " +
+          "join condition and when each input reports exactly one partition"))
+  val COMET_EXEC_SORT_MERGE_JOIN_RIGHT_KEY_REDUCTION_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.sortMergeJoin.rightKeyReduction.enabled")
+      .category(CATEGORY_EXEC)
+      .doc("Reduce repeated integer keys before the right sort of an unfiltered left-semi join " +
+        s"over a Comet shuffle. Supports a single column or coalesce expression. $TUNING_GUIDE.")
+      .booleanConf
+      .createWithDefault(false)
   val COMET_EXEC_EXISTENCE_JOIN_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.exec.existenceJoin.enabled")
       .category(CATEGORY_ENABLE_EXEC)
       .doc(
-        "Whether to enable native ExistenceJoin, produced when EXISTS / NOT EXISTS / IN is " +
+        "Whether to run ExistenceJoin in Comet, produced when EXISTS / NOT EXISTS / IN is " +
           "combined with another predicate via OR. Sort-merge joins, residual (non-equi) join " +
-          "conditions, computed (non-column) join keys, and NOT IN fall back to Spark.")
+          "conditions, computed (non-column) join keys, and NOT IN combined with OR fall back " +
+          "to Spark.")
       .booleanConf
       .createWithDefault(true)
   val COMET_EXEC_AGGREGATE_ENABLED: ConfigEntry[Boolean] =
     createExecEnabledConfig("aggregate", defaultValue = true)
   val COMET_EXEC_COLLECT_LIMIT_ENABLED: ConfigEntry[Boolean] =
     createExecEnabledConfig("collectLimit", defaultValue = true)
+  val COMET_EXEC_COLLECT_METRICS_ENABLED: ConfigEntry[Boolean] =
+    createExecEnabledConfig("collectMetrics", defaultValue = true)
   val COMET_EXEC_COALESCE_ENABLED: ConfigEntry[Boolean] =
     createExecEnabledConfig("coalesce", defaultValue = true)
   val COMET_EXEC_UNION_ENABLED: ConfigEntry[Boolean] =
@@ -313,10 +474,11 @@ object CometConf extends ShimCometConf {
       "range",
       defaultValue = false,
       notes = Some(
-        "When enabled, Comet generates the rows of `spark.range` and SQL `range()` in native " +
-          "code, so the operators above them can run natively. It is off by default because " +
-          "it can be slower than Spark when those operators are only cheap expressions, such " +
-          "as a filter, which Spark compiles together with the range into one loop"))
+        "When enabled, Comet can generate the rows of eligible `spark.range` and SQL " +
+          "`range()` calls in Rust, so the operators above them can run in Comet. It is off " +
+          "by default because it can be slower than Spark when those operators are only " +
+          "cheap expressions, such as a filter, which Spark compiles together with the range " +
+          "into one loop"))
   val COMET_EXEC_EMPTY_RELATION_ENABLED: ConfigEntry[Boolean] =
     createExecEnabledConfig("emptyRelation", defaultValue = true)
   val COMET_EXEC_SAMPLE_ENABLED: ConfigEntry[Boolean] =
@@ -326,32 +488,39 @@ object CometConf extends ShimCometConf {
       "mergeRows",
       defaultValue = false,
       notes = Some(
-        "Only takes effect on Spark 3.5 and 4.0. Spark 3.4 has no MergeRowsExec, and Spark " +
-          "4.1 and later keep MergeRowsExec on Spark so V2 writers can consume its row-level " +
-          "metrics (https://github.com/apache/datafusion-comet/issues/6606)"))
+        "On Spark 4.1 and later, stock V2 writers retain Spark MergeRowsExec for MergeSummary; " +
+          "Comet's MergeRows is used only where the enclosing Comet write path preserves that " +
+          "contract."))
 
   val COMET_EXEC_IN_MEMORY_CACHE_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.exec.inMemoryCache.enabled")
       .category(CATEGORY_EXEC)
-      .doc("Whether to enable Comet native execution for in-memory cached tables. Its value at " +
-        "startup also decides whether CometDriverPlugin installs Comet's cache serializer, " +
-        "which stores cached data in Arrow format. The plugin installs it only if " +
-        "spark.comet.enabled and spark.comet.exec.enabled are also enabled at startup, and " +
-        "only with one of Comet's shuffle managers while Comet shuffle is enabled. " +
+      .doc("Whether to enable Comet scans and fused Spark reads of in-memory cached tables. " +
+        "Requires spark.comet.enabled=true. On Spark 4.0 and later, it also decides how an " +
+        "adaptive cached plan is built: when the final stage ends in a Spark row operator, " +
+        "Comet writes the rows straight into Arrow batches for the cache instead of " +
+        "having Spark fill its own column vectors first. At startup, this setting also decides " +
+        "whether CometDriverPlugin installs Comet's cache serializer, which stores cached " +
+        "data in Arrow format. The plugin installs it only if spark.comet.enabled and " +
+        "spark.comet.exec.enabled are also enabled at startup, and only with one of Comet's " +
+        "shuffle managers while Comet shuffle is enabled. " +
         "Because spark.sql.cache.serializer is a " +
         "static config, the cached format is fixed for the application, and disabling this " +
-        "at runtime only sends cached scans back to Spark's execution path. Relations whose " +
-        "schema Comet's Arrow writer does not support are always cached in Spark's default " +
+        "or spark.comet.enabled at runtime sends cached scans back to Spark's execution path " +
+        "without the fused reader. Relations whose schema Comet's Arrow writer does not " +
+        "support are always cached in Spark's default " +
         "format. Each cached batch is stored as one Arrow IPC record batch with per-buffer " +
-        "zstd compression, and a scan copies out only the buffers of the columns it projected, " +
-        "so the unselected ones are never decompressed. Reads that feed Spark operators rather " +
-        "than Comet ones still pay a row conversion the default format avoids, and can be " +
-        "slower than Spark's cache. With spark.kryo.registrationRequired=true, the plugin " +
-        "installs it only if Kryo has registered Comet's cached batch, as " +
+        "compression, and a scan copies out only the buffers of the columns it " +
+        "projected, so the unselected ones are never decompressed. Eligible Spark " +
+        "whole-stage codegen consumers read cached vectors directly when vectorized cache " +
+        "reading is enabled; other Spark row consumers use a reusable row buffer. Decoding " +
+        "costs can still make wide numeric reads slower than Spark's default cache. With " +
+        "spark.kryo.registrationRequired=true, the plugin installs it only if Kryo has " +
+        "registered Comet's cached batch, as " +
         "spark.kryo.registrator=org.apache.comet.CometKryoRegistrator does when set before " +
-        "creating the SparkContext, because Kryo would otherwise reject a cached block as soon " +
-        "as it is serialized, including the disk half of the default MEMORY_AND_DISK storage " +
-        "level.")
+        "creating the SparkContext, because Kryo would otherwise reject a cached block as " +
+        "soon as it is serialized, including the disk half of the default " +
+        "MEMORY_AND_DISK storage level.")
       .booleanConf
       .createWithDefault(false)
 
@@ -360,20 +529,20 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_EXEC)
       .doc(
         "The Arrow IPC compression codec used when Comet's cache serializer writes cached " +
-          "data. Unlike spark.io.compression.codec, this compresses each Arrow buffer " +
-          "separately rather than the batch as a whole, which is what lets a projected scan " +
-          "decompress only the columns it selected. zstd is the default for footprint rather " +
-          "than speed: it stores cached data in a fraction of the memory, but makes " +
-          "materializing slower, and a read slower in proportion to how many columns it " +
-          "selects. Set to none when a relation fits in memory uncompressed and is read at " +
-          "close to full width. " +
+          "data: zstd, lz4 or none. Unlike spark.io.compression.codec, this compresses each " +
+          "Arrow buffer separately rather than the batch as a whole, which is what lets a " +
+          "projected scan decompress only the columns it selected. zstd is the default for " +
+          "footprint rather than speed: it stores cached data in a fraction of the memory, but " +
+          "makes materializing slower, and a read slower in proportion to how many columns it " +
+          "selects. lz4 decompresses several times faster than zstd, which makes wide reads " +
+          "much faster, at around three times zstd's footprint. It uses lz4-java, the " +
+          "JNI-accelerated library behind spark.io.compression.codec, rather than Arrow's own " +
+          "pure-Java lz4. Set to none when a relation fits in memory uncompressed and is read " +
+          "at close to full width. " +
           "Only affects newly cached data; the codec a batch was written with is recorded in " +
-          "the batch itself and is what the read path uses. Arrow's lz4 is deliberately not " +
-          "offered: it is a pure-Java implementation, unrelated to the JNI-accelerated lz4 " +
-          "behind spark.io.compression.codec, and is orders of magnitude slower to write than " +
-          "zstd while also producing larger output.")
+          "the batch itself and is what the read path uses.")
       .stringConf
-      .checkValues(Set("none", "zstd"))
+      .checkValues(Set("none", "zstd", "lz4"))
       .createWithDefault("zstd")
 
   val COMET_EXEC_IN_MEMORY_CACHE_COMPRESSION_ZSTD_LEVEL: ConfigEntry[Int] =
@@ -399,13 +568,35 @@ object CometConf extends ShimCometConf {
   val COMET_NATIVE_COLUMNAR_TO_ROW_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.columnarToRow.native.enabled")
       .category(CATEGORY_EXEC)
-      .doc(
-        "Whether to enable native columnar to row conversion. When enabled, Comet will use " +
-          "native Rust code to convert Arrow columnar data to Spark UnsafeRow format instead " +
-          "of the JVM implementation. The native conversion carries a fixed JNI cost per batch " +
-          "and is slower than the JVM implementation for small batches.")
+      .doc("Deprecated: this config will be removed in a future major release. It has no " +
+        "effect: Comet always converts Arrow batches to Spark rows on the JVM.")
       .booleanConf
       .createWithDefault(false)
+
+  val COMET_DIRECT_COLUMNAR_TO_ROW_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.columnarToRow.direct.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Experimental: Whether to use the direct columnar to row converter in Comet's " +
+          "columnar to row operator's non-codegen paths (including broadcast relation " +
+          "builds). The direct converter writes values straight from Arrow buffers into " +
+          "UnsafeRow format without per-value object allocation, which is significantly " +
+          "faster for decimal-heavy schemas. Schemas with unsupported data types fall back " +
+          "to the default conversion.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_DIRECT_COLUMNAR_TO_ROW_MIN_BATCH_SIZE: ConfigEntry[Int] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.columnarToRow.direct.minBatchSize")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Experimental: Batches with fewer rows than this use the default conversion even " +
+          s"when $COMET_EXEC_CONFIG_PREFIX.columnarToRow.direct.enabled is true, since the " +
+          "direct converter's per-batch setup does not amortize on very small batches. Only " +
+          "applies when the direct columnar to row converter is enabled.")
+      .intConf
+      .checkValue(_ >= 0, "Must be >= 0.")
+      .createWithDefault(128)
 
   val COMET_EXEC_SORT_MERGE_JOIN_WITH_JOIN_FILTER_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.exec.sortMergeJoinWithJoinFilter.enabled")
@@ -427,6 +618,16 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_NATIVE_ARROW_PYTHON_UDF_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.exec.nativeArrowPythonUDF.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Experimental: execute Spark 4.1+ scalar @arrow_udf functions inside a Rust-implemented " +
+          "Comet plan via PyO3. Requires a native library built with the python-udf Cargo " +
+          "feature and a compatible Python/PyArrow installation on every executor.")
+      .booleanConf
+      .createWithDefault(false)
+
   val COMET_TRACING_ENABLED: ConfigEntry[Boolean] = conf("spark.comet.tracing.enabled")
     .category(CATEGORY_TUNING)
     .doc(s"Enable fine-grained tracing of events and memory usage. $TRACING_GUIDE.")
@@ -436,9 +637,10 @@ object CometConf extends ShimCometConf {
   val COMET_MEMORY_LOG_INTERVAL: ConfigEntry[Long] = conf("spark.comet.memory.logInterval")
     .category(CATEGORY_TUNING)
     .doc(
-      "How often each executor logs its native memory usage at INFO level while Comet native " +
-        "plans are running: the bytes the native allocator has handed out, the bytes reserved " +
-        "in Comet's memory pools, and the Arrow memory Comet holds on the JVM side. The " +
+      "How often each executor logs its native memory usage at INFO level while Comet's " +
+        "Rust-implemented plans are running: the bytes the Rust allocator has handed out, " +
+        "the bytes reserved in Comet's memory pools, and the Arrow memory Comet holds on the " +
+        "JVM side. The " +
         "difference between the first two is native memory that the pools are not accounting " +
         "for. The executor logs one line per interval however many tasks are " +
         "running, and one more after the last plan finishes. It logs a warning when the " +
@@ -447,7 +649,7 @@ object CometConf extends ShimCometConf {
         "executor also sends its samples to the driver, which writes the one with the most " +
         "untracked memory and the last of every minute to the event log, as " +
         "CometExecutorMemoryUsage events. This is an " +
-        "executor setting, read when an executor starts its first Comet native plan, so it " +
+        "executor setting, read when an executor starts its first Rust-implemented plan, so it " +
         "must be set when the application is submitted. An invalid value disables the log " +
         s"with a warning. Set to 0 to disable. $TUNING_GUIDE.")
     .timeConf(TimeUnit.MILLISECONDS)
@@ -463,9 +665,10 @@ object CometConf extends ShimCometConf {
           "Note that this requires setting `spark.shuffle.manager` to " +
           "`org.apache.spark.sql.comet.execution.shuffle.CometShuffleManager` or " +
           "`org.apache.spark.sql.comet.execution.shuffle.CometCelebornShuffleManager`. " +
-          "Celeborn requires explicit native mode and compatible application settings. " +
+          "Celeborn requires explicit `native` mode and compatible application settings. " +
           "`spark.shuffle.manager` must be set before starting the Spark application and " +
-          "cannot be changed during the application.")
+          "cannot be changed during the application. On Spark 4.0 and later, " +
+          "`org.apache.spark.CometPlugin` sets it to `CometShuffleManager` if it is unset.")
       .booleanConf
       .createWithDefault(true)
 
@@ -474,8 +677,8 @@ object CometConf extends ShimCometConf {
       .withAlternative(s"$COMET_EXEC_CONFIG_PREFIX.shuffle.directRead.enabled")
       .category(CATEGORY_SHUFFLE)
       .doc(
-        "When enabled, native operators that consume shuffle output will read " +
-          "compressed shuffle blocks directly in native code, bypassing Arrow FFI. " +
+        "Allows eligible Rust-implemented operators to read compressed shuffle blocks " +
+          "directly, bypassing Arrow FFI. " +
           "Applies to both native shuffle and JVM columnar shuffle. " +
           "Requires spark.comet.shuffle.enabled to be true.")
       .booleanConf
@@ -497,11 +700,53 @@ object CometConf extends ShimCometConf {
     conf(s"$COMET_EXEC_CONFIG_PREFIX.broadcast.enabled")
       .category(CATEGORY_EXEC)
       .doc(
-        "Whether to force enabling broadcasting for Comet native operators. " +
+        "Whether to force enabling broadcasting for Comet operators. " +
           "Comet broadcast feature will be enabled automatically by " +
           "Comet extension. But for unit tests, we need this feature to force enabling it " +
           "for invalid cases. So this config is only used for unit test.")
       .internal()
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_EXEC_BROADCAST_SHARE_DECODED_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.broadcastExchange.shareDecoded.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Whether the tasks of an executor that read a Comet broadcast at the same time share " +
+          "one decoded copy of it. The first of them decodes the broadcast, and the others " +
+          "wait for it instead of decoding it themselves. When the last of them completes, the " +
+          "executor keeps the copy for later tasks until Spark removes the broadcast from it, " +
+          s"within $COMET_EXEC_CONFIG_PREFIX.broadcastExchange.shareDecoded.maxIdleSize. When " +
+          s"disabled, every task decodes the whole broadcast for itself. $TUNING_GUIDE.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val COMET_EXEC_BROADCAST_SHARE_DECODED_MAX_IDLE_SIZE: ConfigEntry[Long] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.broadcastExchange.shareDecoded.maxIdleSize")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "The most bytes of shared decoded copies of Comet broadcasts that an executor keeps " +
+          "for later tasks once no task holds them, over all broadcasts, when " +
+          s"${COMET_EXEC_BROADCAST_SHARE_DECODED_ENABLED.key} is true. A kept copy is freed " +
+          "when Spark removes its broadcast from the executor, as when the broadcast is " +
+          "unpersisted or destroyed, or when the driver cleans up a broadcast that nothing " +
+          "references any more. A copy larger than this is freed as soon as no task holds it, " +
+          "and keeping a copy frees the copies kept longest until the rest fit. The kept " +
+          "copies are JVM-side Arrow memory that neither Spark nor Comet's memory pools " +
+          "account for. Set to 0 to free every copy as soon as no task holds it. " +
+          s"$TUNING_GUIDE.")
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "The idle size of shared broadcast decodes must not be negative")
+      .createWithDefault(32L * 1024 * 1024)
+
+  val COMET_BROADCAST_PRODUCER_COALESCE_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.exec.broadcastExchange.producerCoalesce.enabled")
+      .category(CATEGORY_EXEC)
+      .doc("Experimental batching for direct local native shuffle reads feeding a broadcast " +
+        "exchange. Combines small INT, BIGINT, BOOLEAN, STRING and BINARY batches before " +
+        "Arrow export and serialization. Large batches pass through without copying. " +
+        "Measure the setting on your workload before enabling it, particularly for wide rows. " +
+        s"$TUNING_GUIDE.")
       .booleanConf
       .createWithDefault(false)
 
@@ -514,11 +759,27 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_FORCE_SHJ_MAX_BUILD_SIZE: OptionalConfigEntry[Long] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.forceShuffledHashJoin.maxBuildSize")
+      .category(CATEGORY_EXEC)
+      .doc(s"The build side size below which `${COMET_FORCE_SHJ.key}` converts a " +
+        "SortMergeJoin to ShuffledHashJoin. The size is Spark's planning estimate of the build " +
+        "child, or under AQE the materialized shuffle size of the build side. A build side at " +
+        "or over this size, or one with no statistics, keeps the SortMergeJoin. When unset, " +
+        "Spark's own rule applies: `spark.sql.autoBroadcastJoinThreshold` times the initial " +
+        "shuffle partition count (`spark.sql.adaptive.coalescePartitions.initialPartitionNum` " +
+        "when AQE and partition coalescing are both on and it is set, else " +
+        "`spark.sql.shuffle.partitions`). When broadcasts are disabled with a non-positive " +
+        "threshold, Spark's default threshold of 10 MB is used instead. A " +
+        s"non-positive value removes the limit. $TUNING_GUIDE.")
+      .bytesConf(ByteUnit.BYTE)
+      .createOptional
+
   val COMET_EXEC_AGGREGATE_SKIP_PARTIAL_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.skipPartial.enabled")
       .category(CATEGORY_EXEC)
       .doc(
-        "Experimental opt-in: let a native partial aggregate stop aggregating once its input " +
+        "Experimental opt-in: let a Comet partial aggregate stop aggregating once its input " +
           "looks mostly distinct, and send the rest of the task's rows to the shuffle " +
           "unaggregated. Only applies to partial aggregates that feed Comet native shuffle " +
           "and whose aggregate functions, if any, are all single-argument COUNT. The check " +
@@ -528,16 +789,44 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.dynamicFilter.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Experimental opt-in: use a partial MIN or MAX's improving bound to prune row groups " +
+          "in native Parquet scans. Supports one unfiltered, non-distinct aggregate over a " +
+          "direct signed integer column, without grouping. Bounds remain local to each task. " +
+          "Expressions, filters, limits, Spark exchanges and JVM/Arrow boundaries stop reader " +
+          "attachment. Unsupported plans and encrypted scans retain ordinary aggregation. " +
+          "Inspects footers before execution and skips pruning when any file has more than " +
+          "64 row groups or when retained footer metadata exceeds 8 MiB.")
+      .booleanConf
+      .createWithDefault(false)
+
   val COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.join.dynamicFilter.enabled")
       .category(CATEGORY_EXEC)
+      .doc("Experimental opt-in: use a completed Comet hash join build's key domain to prune " +
+        "eligible row groups in native Parquet scans and filter probe batches before the hash " +
+        "probe. Supports inner joins with one direct signed integer key and one DataFusion " +
+        "partition per input, including both Spark build sides. The probe filter remains " +
+        "active when reader pruning is unavailable. Unsupported joins retain their existing " +
+        "execution path. Filters do not cross Spark exchanges or JVM/Arrow boundaries.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_EXEC_JOIN_DYNAMIC_FILTER_ALLOW_DETERMINISTIC_FILTER_PUSHDOWN: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.join.dynamicFilter.allowDeterministicFilterPushdown")
+      .category(CATEGORY_EXEC)
       .doc(
-        "Experimental opt-in: use a completed native hash join build's key domain to prune " +
-          "eligible native Parquet row groups and filter probe batches before the hash probe. " +
-          "Supports inner joins with one direct signed integer key and one native partition " +
-          "per input, including both Spark build sides. The probe filter remains active " +
-          "when reader pruning is unavailable. Unsupported joins retain their existing " +
-          "execution path. Filters do not cross Spark exchanges or JVM/Arrow boundaries.")
+        "Allow Comet's join runtime filters to reach Parquet readers through deterministic " +
+          "residual predicates. Requires spark.comet.exec.join.dynamicFilter.enabled. " +
+          "This can skip expression errors on rows eliminated before the residual runs, " +
+          "including division-by-zero and ANSI cast errors. Errors on retained rows and " +
+          "Parquet schema conversion checks are preserved. Nondeterministic predicates, " +
+          "all standalone projections (including column-only projections), and limits remain " +
+          "reader propagation boundaries. When false, " +
+          "only direct-column IS NOT NULL checks combined with AND can be crossed.")
       .booleanConf
       .createWithDefault(false)
 
@@ -545,10 +834,10 @@ object CometConf extends ShimCometConf {
     conf(s"$COMET_EXEC_CONFIG_PREFIX.topK.fusion.enabled")
       .category(CATEGORY_EXEC)
       .doc(
-        "Experimental opt-in: run an eligible local TopK in the same native execution as its " +
-          "Parquet scan. Supports one direct signed integer sort key. This changes the local " +
-          "execution pipeline and can reduce scan/TopK overlap, so it may be slower for some " +
-          "workloads.")
+        "Experimental opt-in: run an eligible local TopK in the same Rust-implemented plan as " +
+          "its Parquet scan. Supports one direct signed integer sort key. This changes the " +
+          "local execution pipeline and can reduce scan/TopK overlap, so it may be slower for " +
+          "some workloads.")
       .booleanConf
       .createWithDefault(false)
 
@@ -557,21 +846,65 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_EXEC)
       .doc(
         "Experimental opt-in: use a local TopK heap's improving threshold to prune " +
-          "eligible native Parquet input. Requires spark.comet.exec.topK.fusion.enabled. " +
+          "eligible native Parquet scan input. Requires spark.comet.exec.topK.fusion.enabled. " +
           "Supports one direct signed integer sort key. Thresholds are local to each " +
-          "native execution and do not cross Spark exchanges or JVM/Arrow boundaries. " +
+          "Rust-implemented plan and do not cross Spark exchanges or JVM/Arrow boundaries. " +
           "Unsupported readers retain ordinary TopK execution.")
       .booleanConf
       .createWithDefault(false)
+
+  // Used on native side. Check spark_config.rs how the config is used
+  val COMET_NATIVE_UDF_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.nativeUdf.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Whether UDF shared libraries may be loaded. A UDF library is a shared library that " +
+          "runs with the full privileges of the JVM process, so an operator who does not want " +
+          "any can turn the feature off. When false, `CometNativeUDF.register` fails on the " +
+          "driver, and a plan that names a UDF library fails on the executor rather " +
+          "than loading it.")
+      .booleanConf
+      .createWithDefault(true)
+
+  // Used on native side. Check spark_config.rs how the config is used
+  val COMET_NATIVE_UDF_ALLOWED_PATHS: ConfigEntry[Seq[String]] =
+    conf("spark.comet.nativeUdf.allowedPaths")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "A comma-separated list of directories that UDF shared libraries may be loaded from. " +
+          "When set, a library is loaded only if its path is absolute and, after symlinks and " +
+          "`..` are resolved, lies under one of these directories, which are themselves " +
+          "resolved the same way. A path outside them fails on the driver at registration and " +
+          "again on the executor. When empty, any path is allowed. This limits which files " +
+          "Comet will load, not what the code in them does, and it cannot protect against a " +
+          "file that is replaced after the check, so the directories should be writable only " +
+          "by trusted users. Like any session config, it can be changed by a user who can " +
+          "set Spark configs.")
+      .stringConf
+      .toSequence
+      .createWithDefault(Nil)
+
+  val COMET_NATIVE_LAMBDA_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.exec.nativeLambda.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Whether to evaluate an eligible lambda of a higher-order function in Rust, where it " +
+          "runs vectorized over all the elements of a batch instead of once per element in the " +
+          "JVM. Applies to `filter` and `exists`. The Expression Tuning guide lists the " +
+          "restrictions. Lambdas that cannot run in Rust use the JVM codegen dispatcher (see " +
+          "`spark.comet.exec.scalaUDF.codegen.enabled`), or fall back to Spark when it is " +
+          "disabled or rejects the expression.")
+      .booleanConf
+      .createWithDefault(true)
 
   val COMET_SCALA_UDF_CODEGEN_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.exec.scalaUDF.codegen.enabled")
       .category(CATEGORY_EXEC)
       .doc("Whether to route Spark `ScalaUDF` expressions through Comet's " +
         "Arrow-direct codegen dispatcher. When enabled, a supported ScalaUDF is compiled into " +
-        "a per-batch kernel that reads and writes Arrow vectors directly from native " +
-        "execution. When disabled, plans containing a ScalaUDF fall back to Spark for the " +
-        "enclosing operator. The same dispatcher backs the regex family (`rlike`, " +
+        "a per-batch kernel that reads and writes Arrow vectors directly from inside a " +
+        "Rust-implemented plan. When disabled, plans containing a ScalaUDF fall back to " +
+        "Spark for the enclosing operator. The same dispatcher backs the regex family (`rlike`, " +
         "`regexp_replace`, `split`, `regexp_extract`, `regexp_extract_all`, `regexp_instr`) so " +
         "those route through it by default as well.")
       .booleanConf
@@ -590,13 +923,13 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_SHUFFLE)
       .doc(
         "Whether to allow nested types (struct, array, map) as hash partitioning keys in " +
-          "Comet native shuffle. Comet's native Murmur3 kernel hashes nested types " +
+          "Comet native shuffle. Comet's Rust Murmur3 kernel hashes nested types " +
           "recursively and shares that kernel, and Spark's seed, with the `hash` expression, " +
           "so partition assignment matches Spark. A map key additionally requires the " +
           "`mapsort` normalization that Spark 4.0 and later insert, so maps are rejected on " +
           "earlier versions. Disabled by default until the performance of the nested hashing " +
           "paths has been measured: shapes whose leaves are not primitives, such as " +
-          "`array<struct<...>>`, fall back to a per-element code path in the native hasher " +
+          "`array<struct<...>>`, fall back to a per-element code path in the Rust hasher " +
           "rather than a vectorized one.")
       .booleanConf
       .createWithDefault(false)
@@ -688,7 +1021,7 @@ object CometConf extends ShimCometConf {
       .doc(
         "When enabled, Comet will convert a Spark `ShuffleExchangeExec` to a Comet columnar " +
           "shuffle even when its child is a non-Comet (Spark) plan. Disable to leave such " +
-          "shuffles as native Spark shuffles, restricting Comet shuffle to cases where the " +
+          "shuffles as Spark's built-in shuffles, restricting Comet shuffle to cases where the " +
           "child is already a Comet plan.")
       .booleanConf
       .createWithDefault(true)
@@ -697,14 +1030,14 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.shuffle.revertRedundantColumnar.enabled")
       .withAlternative(s"$COMET_EXEC_CONFIG_PREFIX.shuffle.revertRedundantColumnar.enabled")
       .category(CATEGORY_SHUFFLE)
-      .doc(
-        "When enabled, Comet reverts a `CometShuffleExchangeExec` with `CometColumnarShuffle` " +
-          "back to Spark's `ShuffleExchangeExec` when both its parent and child are non-Comet " +
-          "hash aggregate operators. This avoids a redundant " +
-          "row -> Arrow -> shuffle -> Arrow -> row conversion when no Comet operator on either " +
-          "side can consume columnar output. Disable to keep Comet columnar shuffle even in " +
-          "that case, which preserves Comet's off-heap shuffle memory accounting at the cost of " +
-          "the extra conversion.")
+      .doc("When enabled, Comet reverts a `CometShuffleExchangeExec` with `CometColumnarShuffle` " +
+        "back to Spark's `ShuffleExchangeExec` when both its parent and child are non-Comet " +
+        "aggregate operators. The same applies to a native shuffle whose input " +
+        s"`${COMET_CONVERT_FROM_SHUFFLE_INPUT_ENABLED.key}` converted. This avoids a redundant " +
+        "row -> Arrow -> shuffle -> Arrow -> row conversion when no Comet operator on either " +
+        "side can consume columnar output. Disable to keep the Comet shuffle even in " +
+        "that case, which preserves Comet's off-heap shuffle memory accounting at the cost of " +
+        "the extra conversion.")
       .booleanConf
       .createWithDefault(true)
 
@@ -754,6 +1087,18 @@ object CometConf extends ShimCometConf {
       .intConf
       .createWithDefault(1)
 
+  val COMET_SHUFFLE_COMPRESSION_OFFSETS_AS_LENGTHS: ConfigEntry[Boolean] =
+    conf("spark.comet.shuffle.compression.offsetsAsLengths.enabled")
+      .category(CATEGORY_SHUFFLE)
+      .doc(
+        "Whether Comet shuffle stores the offsets of string, binary, array and map columns as " +
+          "lengths before compressing each block. Lengths compress much better than offsets, " +
+          "which makes shuffle files with such columns smaller. Only takes effect when " +
+          s"${COMET_SHUFFLE_COMPRESSION_CODEC.key} is zstd, and not for Celeborn shuffle or " +
+          "for JVM shuffle blocks with dictionary-encoded columns, which keep their offsets.")
+      .booleanConf
+      .createWithDefault(true)
+
   val COMET_SHUFFLE_JVM_MAX_WRITERS_PER_EXECUTOR: ConfigEntry[Int] = {
     conf("spark.comet.shuffle.jvm.maxWritersPerExecutor")
       .withAlternative(
@@ -796,9 +1141,9 @@ object CometConf extends ShimCometConf {
       .withAlternative("spark.comet.columnar.shuffle.batch.size")
       .category(CATEGORY_SHUFFLE)
       .doc(
-        "Batch size when writing out sorted spill files on the native side. A value larger " +
+        "Batch size when writing out sorted spill files on the Rust side. A value larger " +
           "than the batch size (i.e., `spark.comet.batchSize`) is capped at the batch size, so " +
-          "that the native operators after the shuffle do not receive larger batches than " +
+          "that the Comet operators after the shuffle do not receive larger batches than " +
           "expected.")
       .intConf
       .checkValue(v => v > 0, "Batch size must be positive")
@@ -828,6 +1173,18 @@ object CometConf extends ShimCometConf {
         v => v > 0 && v <= Int.MaxValue,
         s"Write buffer size must be between 1 and ${Int.MaxValue} bytes")
       .createWithDefault(1024 * 1024)
+
+  val COMET_SHUFFLE_READ_BUFFER_SIZE: ConfigEntry[Long] =
+    conf("spark.comet.shuffle.readBufferSize")
+      .category(CATEGORY_SHUFFLE)
+      .doc(
+        "Size in bytes of each read from a shuffle block stream. Comet reads a shuffle block " +
+          "through a reusable buffer of this size per task thread before decoding it.")
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(
+        v => v > 0 && v <= Int.MaxValue,
+        s"Read buffer size must be between 1 and ${Int.MaxValue} bytes")
+      .createWithDefault(CometShuffleBlockIterator.DEFAULT_READ_BUFFER_SIZE.toLong)
 
   val COMET_SHUFFLE_JVM_PREFER_DICTIONARY_RATIO: ConfigEntry[Double] = conf(
     "spark.comet.shuffle.jvm.preferDictionary.ratio")
@@ -881,14 +1238,14 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.shuffle.rss.maxInFlightBytes")
       .category(CATEGORY_SHUFFLE)
       .doc(
-        "Maximum shuffle bytes admitted concurrently by native Comet map attempts sharing " +
-          "an executor-side remote shuffle client. Admission includes native encoding " +
-          "scratch and overlapping native, JNI, and remote shuffle frame copies. " +
+        "Maximum shuffle bytes admitted concurrently by Comet native shuffle map attempts " +
+          "sharing an executor-side remote shuffle client. Admission includes Rust-side " +
+          "encoding scratch and overlapping Rust, JNI, and remote shuffle frame copies. " +
           "A frame must fit its codec and Arrow workspace as well as its encoded bytes; " +
           "ordinary uncompressed frames need approximately seven times their size plus " +
           "schema and transport overhead. Compressed frames also reserve workspace for " +
           "their uncompressed data. Admission is acquired before encoding. " +
-          "Encrypted native RSS is not supported; " +
+          "Encrypted native shuffle to a remote shuffle service is not supported; " +
           "use ordinary Spark shuffle when spark.io.encryption.enabled is true.")
       .bytesConf(ByteUnit.BYTE)
       .checkValue(
@@ -900,12 +1257,11 @@ object CometConf extends ShimCometConf {
   val COMET_DEBUG_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.debug.enabled")
       .category(CATEGORY_EXEC)
-      .doc(
-        "Whether to enable debug mode for Comet. " +
-          "When enabled, Comet will do additional checks for debugging purpose. For example, " +
-          "validating array when importing arrays from JVM at native side. Note that these " +
-          "checks may be expensive in performance and should only be enabled for debugging " +
-          "purpose.")
+      .doc("Whether to enable debug mode for Comet. " +
+        "When enabled, Comet will do additional checks for debugging purpose. For example, " +
+        "validating arrays on the Rust side before exporting them to the JVM. Note that these " +
+        "checks may be expensive in performance and should only be enabled for debugging " +
+        "purpose.")
       .booleanConf
       .createWithDefault(false)
 
@@ -938,7 +1294,7 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_EXEC_EXPLAIN)
       .doc(
         "When this setting is enabled, Comet will provide a tree representation of " +
-          "the native query plan before execution and again after execution, with " +
+          "the Rust plan before execution and again after execution, with " +
           "metrics.")
       .booleanConf
       .createWithDefault(false)
@@ -965,7 +1321,7 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_EXEC_EXPLAIN)
       .doc(
         "When this setting is enabled, Comet will provide logging explaining the reason(s) " +
-          "why a query stage cannot be executed natively. Set this to false to " +
+          "why a query stage cannot run in Comet. Set this to false to " +
           "reduce the amount of logging.")
       .booleanConf
       .createWithDefault(false)
@@ -985,9 +1341,9 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_EXEC_EXPLAIN)
       .doc(
         "When enabled, Comet logs the plan it would have executed, with a coverage " +
-          "summary, to the driver log and then lets Spark execute the query unchanged. Native " +
-          "planning failures are not detected, so the coverage can be optimistic. Requires " +
-          "`spark.comet.exec.enabled=true`.")
+          "summary, to the driver log and then lets Spark execute the query unchanged. " +
+          "Planning failures on the Rust side are not detected, so the coverage can be " +
+          "optimistic. Requires `spark.comet.exec.enabled=true`.")
       .booleanConf
       .createWithDefault(false)
 
@@ -996,10 +1352,28 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_TESTING)
       .doc(
         "Test-only. When enabled, Comet throws if it declines to convert an operator that it " +
-          "could otherwise have converted (all children are already native) without recording a " +
-          "fallback reason on the operator or on any of its expressions. Without this check, a " +
-          "serde that returns `None` and forgets to state a reason silently produces a generic " +
-          "'<operator> is not supported' message instead of a visible failure. Enabled for all " +
+          "could otherwise have converted (all children are `CometNativeExec` instances) without " +
+          "recording a fallback reason on the operator or on any of its expressions. Without " +
+          "this check, a serde that returns `None` and forgets to state a reason silently " +
+          "produces a generic '<operator> is not supported' message instead of a visible " +
+          "failure. Enabled for all Comet test suites via `CometTestBase`.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_STRICT_TIMESTAMP_LABELS: ConfigEntry[Boolean] =
+    conf("spark.comet.testing.strictTimestampLabels.enabled")
+      .category(CATEGORY_TESTING)
+      .doc(
+        "Test-only. When enabled, Comet fails a query whose Rust-implemented plan labels a " +
+          "timestamp with a different timezone than Comet's convention, which is `UTC` for " +
+          "`TimestampType` and no timezone for `TimestampNTZType`. Every output batch of such " +
+          "a plan is checked against the Spark output types, and the casts that scans and the " +
+          "native shuffle writer would otherwise apply to repair a label fail instead. " +
+          "Relabelling leaves the stored microseconds unchanged, so comparing projected " +
+          "timestamp values alone can miss an incorrect label, but inside a " +
+          "Rust-implemented plan a wrong label breaks comparisons and type coercion, and a " +
+          "missing one makes kernels read the values as wall-clock time. Enabled for all " +
           "Comet test suites via `CometTestBase`.")
       .internal()
       .booleanConf
@@ -1034,7 +1408,7 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.exec.memoryPool")
       .category(CATEGORY_TUNING)
       .doc(
-        "The type of memory pool to be used for Comet native execution when running Spark in " +
+        "The type of memory pool to be used by Comet's Rust code when running Spark in " +
           "off-heap mode. Available pool types are `greedy_unified` and `fair_unified`. " +
           s"$TUNING_GUIDE.")
       .stringConf
@@ -1050,9 +1424,10 @@ object CometConf extends ShimCometConf {
           "leave room in spark.memory.offHeap.size for native memory that Comet's memory " +
           "pools do not track, because Spark hands out the whole off-heap pool whatever this " +
           "is set to. Size spark.executor.memoryOverhead for that memory instead. Only applies " +
-          "to off-heap mode, where the fair_unified pool limits each memory consumer in a task " +
-          "to this fraction of the off-heap size divided by the task's consumers, and the " +
-          s"greedy_unified pool ignores it. $TUNING_GUIDE.")
+          "to off-heap mode, where the fair_unified pool limits each task to this fraction " +
+          "of the off-heap size, which is tighter than Spark's own limit of an even share of " +
+          "the pool per running task only when it is below one over the number of running " +
+          s"tasks, and the greedy_unified pool ignores it. $TUNING_GUIDE.")
       .doubleConf
       .createWithDefault(1.0)
 
@@ -1088,7 +1463,7 @@ object CometConf extends ShimCometConf {
       .doc("Test-only. When set, the Comet driver plugin registers a query listener that " +
         "records every Iceberg write the application runs, the writer that ran it (Comet's " +
         "native writer, the JVM writer behind Comet's split operator, or Spark's own V2 write) " +
-        "and the reasons Comet recorded for not writing natively, as JSON lines in this " +
+        "and the reasons Comet recorded for not using its native writer, as JSON lines in this " +
         "directory. `dev/ci/summarize-iceberg-writes.py` summarizes them. The Iceberg Spark " +
         "test jobs set it through the environment variable so the Iceberg diffs need no change.")
       .stringConf
@@ -1113,12 +1488,30 @@ object CometConf extends ShimCometConf {
           s"`${COMET_SPARK_TO_ARROW_ENABLED.key}` is true, each named by its Spark class name " +
           "without the `Exec` suffix. It is for operators that have no `spark.comet.convert` " +
           "config of their own, such as `BatchScan` for a Data Source V2 connector, or " +
-          "`FileSourceScan` for file formats other than Parquet, JSON and CSV. Naming `Range`, " +
-          "`InMemoryTableScan`, `RDDScan` or `OneRowRelation` is deprecated and will stop " +
-          "working in a future major release. Use their `spark.comet.convert` configs instead.")
+          "`FileSourceScan` for file formats other than Parquet, JSON, CSV and Text. Naming " +
+          "`Range`, `InMemoryTableScan`, `RDDScan`, `OneRowRelation` or `RowDataSourceScan`, " +
+          "or naming `FileSourceScan` or `BatchScan` to convert a Text scan, is deprecated " +
+          "and will stop working in a future major release. Use their `spark.comet.convert` " +
+          "configs instead.")
       .stringConf
       .toSequence
       .createWithDefault(Nil)
+
+  val COMET_CONVERT_BROADCAST_BUILD_SIDE_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.convert.broadcastBuildSide.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "When enabled, Comet can convert a file or V2 scan that it has no native scan for " +
+          "(for example an ORC source) to Arrow for an eligible broadcast join, when that scan " +
+          "feeds the build side and every scan on the probe side is already a native scan. " +
+          "The build side is usually small (auto-broadcasts are " +
+          "capped by the broadcast threshold), so the row to Arrow copy is usually cheap - " +
+          "though an explicit BROADCAST hint or a selective filter above the scan can make it " +
+          "larger. With dynamic partition pruning the dimension is also read a second time for " +
+          "the pruning subquery. Set this to false to keep such build sides on Spark. This " +
+          "setting does not enable conversion of Spark's Parquet, JSON, CSV or Text scans.")
+      .booleanConf
+      .createWithDefault(true)
 
   val COMET_CASE_CONVERSION_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.caseConversion.enabled")
@@ -1135,7 +1528,7 @@ object CometConf extends ShimCometConf {
         "Parquet files may contain unsigned 8-bit integers (UINT_8) which Spark maps to " +
           "ShortType. When this config is true (default), Comet falls back to Spark for " +
           "ShortType columns because we cannot distinguish signed INT16 (safe) from unsigned " +
-          "UINT_8 (may produce different results). Set to false to allow native execution of " +
+          "UINT_8 (may produce different results). Set to false to allow Comet to read " +
           "ShortType columns if you know your data does not contain unsigned UINT_8 columns " +
           s"from improperly encoded Parquet files. $COMPAT_GUIDE.")
       .booleanConf
@@ -1161,9 +1554,7 @@ object CometConf extends ShimCometConf {
         "When enabled, fall back to Spark for floating-point operations that may differ from " +
           "Spark, such as comparing -0.0 and 0.0. `ORDER BY`, window ordering and range " +
           "partitioning keys are unaffected, including floating-point values nested in arrays " +
-          "and structs, because Comet normalizes those comparison keys to match Spark. The " +
-          "exception is a nested key whose type can hold a null element or field, which falls " +
-          "back until the native sort and window frames order those nulls as Spark does. " +
+          "and structs, because Comet normalizes those comparison keys to match Spark. " +
           "`sort_array` is unaffected too, because it follows Spark's ordering. " +
           s"$COMPAT_GUIDE.")
       .booleanConf
@@ -1182,7 +1573,7 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_EXEC)
       .doc(
         "Whether to enable Comet metrics reporting through Spark's external monitoring system. " +
-          "When enabled, Comet exposes metrics such as native operators, Spark operators, " +
+          "When enabled, Comet exposes metrics such as Comet operators, Spark operators, " +
           "queries planned, transitions, and acceleration ratio. These metrics can be " +
           "visualized through tools like Grafana when a metrics sink (e.g., Prometheus) is " +
           "configured. Disabled by default because Spark plan traversal adds overhead and " +
@@ -1193,13 +1584,19 @@ object CometConf extends ShimCometConf {
 
   val COMET_LIBHDFS_SCHEMES_KEY = "fs.comet.libhdfs.schemes"
 
+  // Declared so the value appears in the generated config reference and can be set at startup
+  // via `spark.hadoop.*`, but never read through this entry: the scan gates read the Hadoop key
+  // above through `NativeConfig.resolveScanLibhdfsSchemes`, so `core-site.xml` is honored too.
   val COMET_LIBHDFS_SCHEMES: OptionalConfigEntry[String] =
     conf(s"spark.hadoop.$COMET_LIBHDFS_SCHEMES_KEY")
       .category(CATEGORY_SCAN)
       .doc(
-        "Defines filesystem schemes (e.g., hdfs, webhdfs) that the native side accesses " +
+        "Defines filesystem schemes (e.g., hdfs, webhdfs) that Comet's Rust code accesses " +
           "via libhdfs, separated by commas. Valid only when built with hdfs-opendal feature " +
-          "enabled.")
+          "enabled. Read from the Hadoop configuration, so it must be set before the " +
+          "SparkSession is created. A native scan does not read a scheme listed only through " +
+          "a reader option. libhdfs reads the settings of a listed scheme, such as " +
+          "`fs.<scheme>.impl`, from the executor's `core-site.xml`.")
       .stringConf
       .createOptional
 
@@ -1227,13 +1624,26 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_TUNING)
       .doc(
         "The maximum amount of data (in bytes) stored inside the temporary directories " +
-          "used by native operators when spilling. Applied to each Comet native plan " +
-          "separately, and a Spark task can run more than one native plan at a time, so an " +
+          "used by Rust-implemented operators when spilling. Applied to each Rust-implemented " +
+          "plan separately, and a Spark task can run more than one such plan at a time, so an " +
           "executor running N concurrent tasks may use more than N times this value on shared " +
           "local disks. Once the limit is reached, further spills will fail and the query will " +
           "error out.")
       .bytesConf(ByteUnit.BYTE)
       .createWithDefault(100L * 1024 * 1024 * 1024) // 100 GB
+
+  // Used on native side. Check spark_config.rs how the config is used
+  val COMET_EXEC_SPILL_COMPRESSION_CODEC: ConfigEntry[String] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.spill.compression.codec")
+      .category(CATEGORY_TUNING)
+      .doc(
+        "The codec used to compress the files that Rust-implemented sorts, aggregations, and " +
+          "joins spill to disk. lz4 and zstd are supported, and none disables compression. " +
+          "zstd writes smaller files than lz4 but uses more CPU. Comet's shuffle writers use " +
+          s"${COMET_SHUFFLE_COMPRESSION_CODEC.key} instead. $TUNING_GUIDE.")
+      .stringConf
+      .checkValues(Set("lz4", "zstd", "none"))
+      .createWithDefault("lz4")
 
   val COMET_RESPECT_DATAFUSION_CONFIGS: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.respectDataFusionConfigs")
@@ -1241,7 +1651,7 @@ object CometConf extends ShimCometConf {
       .doc(
         "Development and testing configuration option to allow DataFusion configs set in " +
           "Spark configuration settings starting with `spark.comet.datafusion.` to be passed " +
-          "into native execution.")
+          "into DataFusion.")
       .booleanConf
       .createWithDefault(false)
 

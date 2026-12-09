@@ -81,6 +81,11 @@ class LanceScanRuleExtension extends CometScanContrib with Logging {
       return None
     }
 
+    if (scanExec.runtimeFilters.nonEmpty) {
+      withFallbackReason(scanExec, "Native Lance scan does not support Spark runtime filters")
+      return None
+    }
+
     val nativePlan = nativeScanPlan(scanExec.scan.asInstanceOf[AnyRef]) match {
       case Some(plan) => plan
       case None =>

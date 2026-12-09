@@ -38,17 +38,19 @@ Run a single test file by adding the file name (without `.sql` extension) after 
 ```
 
 This uses ScalaTest's substring matching, so the argument must match part of the test name.
-Test names follow the pattern `sql-file: expressions/<category>/<file>.sql [<config>]`.
+Test names use paths relative to `sql-tests/`, for example
+`sql-file: expressions/<category>/<file>.sql [<config>]` or
+`sql-file: framework/<file>.sql [<config>]`.
 
 ## Test file location
 
 SQL test files live under:
 
 ```
-spark/src/test/resources/sql-tests/expressions/
+spark/src/test/resources/sql-tests/
 ```
 
-Files are organized into category subdirectories:
+Expression fixtures are organized into category subdirectories:
 
 ```
 expressions/
@@ -67,8 +69,11 @@ expressions/
   struct/        -- create_named_struct, get_struct_field, ...
 ```
 
-The test suite recursively discovers all `.sql` files in these directories. Each file becomes
-one or more ScalaTest test cases.
+SQL test framework regression fixtures live in `framework/`, such as
+`framework/expect_error_class.sql`.
+
+The test suite recursively discovers all `.sql` files under `sql-tests/`. Each file becomes one
+or more ScalaTest test cases.
 
 ## File format
 
@@ -98,6 +103,9 @@ Sets a Spark SQL config for all queries in the file.
 -- Config: spark.sql.ansi.enabled=true
 ```
 
+The first `=` separates the key from the value. Values containing `=`, such as base64
+encryption keys, are preserved. An empty value is allowed; the key must be non-empty.
+
 #### `ConfigMatrix`
 
 Runs the entire file once per combination of values. Multiple `ConfigMatrix` lines produce a
@@ -116,6 +124,47 @@ sql-file: expressions/conditional/in_set.sql [spark.sql.optimizer.inSetConversio
 
 Only add a `ConfigMatrix` directive when there is a real reason to run the test under
 multiple configurations. Do not add `ConfigMatrix` directives speculatively.
+
+Values are comma-separated and must be non-empty. As with `Config`, any `=` within a
+value is preserved. A matrix value overrides a `Config` value for the same key.
+
+#### `ExcludeRules`
+
+Adds fully qualified optimizer rule names to the exclusion list. Constant folding remains
+disabled by default.
+
+```sql
+-- ExcludeRules: org.apache.spark.sql.catalyst.optimizer.NullPropagation
+-- ExcludeRules: org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
+```
+
+Repeated lines are combined, and duplicate rules are removed. Rules declared through
+`Config: spark.sql.optimizer.excludedRules=...` are also retained; a matrix selects the
+value of that config before `ExcludeRules` and the default exclusion are added. Unknown
+rules and rules Spark does not permit excluding fail the fixture rather than silently
+leaving the optimizer unchanged.
+
+Exclude `NullPropagation` when the test needs a NULL argument to reach an expression.
+Disabling ConstantFolding alone does not prevent Spark from replacing `abs(NULL)` with a
+NULL literal.
+
+#### `ConstantFolding`
+
+Lets Spark fold constants for a fixture that tests folded complex literals.
+
+```sql
+-- ConstantFolding: enabled
+```
+
+`disabled` is the default. With `enabled`, an all-literal `array(...)`, `map(...)` or
+`named_struct(...)` can become a complex `Literal` before Comet sees it. This exercises
+Comet's literal handling, rather than its expression constructors. Ordinary all-literal
+function queries may instead fold away entirely; use column inputs when those functions
+must execute in Comet. Combining `enabled` with an explicit ConstantFolding exclusion
+is rejected as contradictory. Repeated `ConstantFolding` directives must agree.
+
+Malformed configuration directives fail that fixture with its file path and source line
+instead of being treated as ordinary comments. Other fixtures still run.
 
 #### `MinSparkVersion`
 
@@ -148,6 +197,35 @@ statement
 INSERT INTO my_table VALUES (1, 2.0), (3, 4.0), (NULL, NULL)
 ```
 
+Use `SET` statements to change SQL configs between queries:
+
+```sql
+-- Starts with the fixture default, ANSI disabled.
+query
+SELECT CAST(v AS INT) FROM my_strings
+
+statement
+SET spark.sql.ansi.enabled=true
+
+query expect_error(CAST_INVALID_INPUT)
+SELECT CAST(v AS INT) FROM my_strings
+```
+
+All SQLConf changes are restored when the fixture finishes, including on failure and
+between matrix combinations. Keys changed by `SET` need not also appear in `Config`.
+`RESET` is restored too, but it removes the selected setting for the remaining queries;
+`RESET` without a key also resets the harness's ANSI and optimizer settings. A mid-file
+`SET spark.sql.optimizer.excludedRules=...` replaces the whole exclusion list, including
+the default ConstantFolding exclusion.
+
+Enabling the codegen dispatcher through `SET` still requires an operator-checking sentinel
+when the file contains `expect_error`, just as enabling it through `Config` does. A plain
+`query`, `expect_native`, `expect_dispatch` or `expect_error_class` can serve as the sentinel.
+Run it under the same settings as the error query.
+
+This isolation covers SQL configs, not `USE`, temporary views or functions, or SQL
+session variables. Manage those separately.
+
 ### Queries
 
 A `query` block executes a SELECT and compares results between Spark and Comet. The query
@@ -155,8 +233,8 @@ mode controls how results are validated.
 
 #### `query` (default mode)
 
-Checks that the query runs natively on Comet (not falling back to Spark) and that results
-match Spark exactly.
+Checks that results match Spark exactly and checks operator coverage. The coverage check allows
+Spark wrapper nodes and does not inspect the Spark input below `CometSparkToColumnarExec`.
 
 ```sql
 query
@@ -165,7 +243,7 @@ SELECT abs(v) FROM test_abs
 
 #### `query spark_answer_only`
 
-Only checks that Comet results match Spark. Does not assert that the query runs natively.
+Only checks that Comet results match Spark. Does not assert that the query runs in Comet.
 Use this for expressions that Comet may not fully support yet but should still produce
 correct results.
 
@@ -207,18 +285,18 @@ SELECT unsupported_func(v) FROM test_table
 Checks results and coverage like a plain `query`, and additionally asserts how Comet evaluated
 the named expressions.
 
-Comet runs an expression either natively (a DataFusion expression) or through the JVM codegen
-dispatcher (Spark's own `doGenCode` compiled into an Arrow batch kernel). Both produce
-Spark-matching results, so a plain `query` cannot tell them apart. Use these modes on fixtures
-where the mechanism is the point of the test, typically an expression whose support depends on
-its argument type.
+Comet runs an expression either in Rust (a DataFusion expression) or through the JVM codegen
+dispatcher (Spark's own `doGenCode` compiled into an Arrow batch kernel). Either can return the
+expected answer for the test input, so a plain `query` cannot tell them apart. Use these modes on
+fixtures where the mechanism is the point of the test, typically an expression whose support
+depends on its argument type.
 
 ```sql
--- BinaryType has no native path and must route through the dispatcher
-query expect_dispatch(bit_length)
-SELECT bit_length(b) FROM test_bit_length_binary
+-- lower routes through the dispatcher unless spark.comet.caseConversion.enabled=true
+query expect_dispatch(lower)
+SELECT lower(s) FROM test_lower
 
--- StringType must stay on the native path
+-- bit_length of a string runs in Rust
 query expect_native(bit_length)
 SELECT bit_length(s) FROM test_bit_length
 ```
@@ -228,8 +306,8 @@ Names are comma-separated. A name is the expression's `prettyName` lowercased (`
 expression asserts both that it ran through the expected mechanism and that it did not run
 through the other one.
 
-A query carries one mode, so a query mixing a native and a dispatched expression has to be split
-into two queries, one per mode.
+A query carries one mode, so a query mixing a Rust-implemented and a dispatched expression has to
+be split into two queries, one per mode.
 
 #### `query ignore(<reason>)`
 
@@ -244,8 +322,12 @@ SELECT space(n) FROM test_space WHERE n < 0
 
 #### `query expect_error(<pattern>)`
 
-Asserts that both Spark and Comet throw an exception containing the given pattern. Use this
-for ANSI mode tests where invalid operations should throw errors.
+Asserts that both Spark and Comet throw an exception containing the given pattern. This mode
+permits fallback to Spark and does not compare structured error classes or SQLSTATE. Use it
+for unstructured exceptions or errors on an intentional fallback path. For structured errors
+from Comet execution, prefer `expect_error_class` below.
+
+The literal-only examples below check error messages; they do not establish Comet coverage.
 
 ```sql
 -- Config: spark.sql.ansi.enabled=true
@@ -263,11 +345,46 @@ query expect_error(INVALID_ARRAY_INDEX)
 SELECT array(1, 2, 3)[10]
 ```
 
+#### `query expect_error_class(<error_class>)`
+
+Checks the planned Comet operators and requires Spark and Comet to throw the same exception
+class, exact error class and SQLSTATE. Neither exception's cause chain may contain a
+`CometNativeException`. Spark 4 also calls the error class a "condition".
+
+The argument is a single uppercase error class, including an optional subclass separated by
+a dot. It is compared exactly, so `ARITHMETIC_OVERFLOW` does not match
+`BINARY_ARITHMETIC_OVERFLOW`.
+
+```sql
+-- Config: spark.sql.ansi.enabled=true
+
+statement
+CREATE TABLE division_input(n int, d int) USING parquet
+
+statement
+INSERT INTO division_input SELECT 1, 0
+
+query expect_error_class(DIVIDE_BY_ZERO)
+SELECT n / d FROM division_input
+```
+
+Read the expression inputs from Parquet columns so the error occurs during execution.
+Errors raised while analyzing or planning the query fail the test. The operator check runs
+before execution, using the initial plan when AQE is enabled, like the other coverage modes.
+Query-context assertions remain in Scala; this mode uses `checkSparkError`'s exception-class,
+error-class and SQLSTATE checks.
+
+Fixtures that enable the codegen dispatcher and use legacy `expect_error` need a sentinel
+query that checks Comet operators. A plain `query`, `expect_native`, `expect_dispatch` or
+`expect_error_class` satisfies that requirement. The strict error-class mode checks its own
+operators and needs no additional successful query.
+
 ## Adding a new test
 
-1. Create a `.sql` file under the appropriate subdirectory in
+1. Create an expression fixture under the appropriate subdirectory in
    `spark/src/test/resources/sql-tests/expressions/`. Create a new subdirectory if no
-   existing category fits.
+   existing category fits. Put SQL test framework regression fixtures in
+   `spark/src/test/resources/sql-tests/framework/`.
 
 2. Add the Apache license header as a SQL comment.
 
@@ -279,10 +396,10 @@ SELECT array(1, 2, 3)[10]
    `NULL`, boundary values, and negative numbers.
 
 5. Add `query` blocks for each expression or behavior to test. Use the default `query` mode
-   when you expect Comet to run the expression natively. Use `query spark_answer_only` when
-   native execution is not yet expected.
+   when you expect the query to run in Comet. Use `query spark_answer_only` when Comet is not
+   yet expected to run it.
 
-   If the expression's serde routes some input types to a native DataFusion expression and
+   If the expression's serde routes some input types to a DataFusion expression in Rust and
    others through the JVM codegen dispatcher, use `expect_native(...)` and `expect_dispatch(...)`
    for those queries. A plain `query` cannot tell the two mechanisms apart, so the split is
    otherwise untested.
@@ -300,8 +417,8 @@ SELECT array(1, 2, 3)[10]
 Reach for `expect_native(...)` / `expect_dispatch(...)` whenever the fixture's own comments
 explain which path an input takes. That comment is a claim about behavior, and these modes are
 what turn it into a test. Expressions worth annotating are the ones whose support level depends
-on argument type or on a config: `round` (float and double dispatch, decimal and integral stay
-native), `lower` / `upper` (dispatch by default), and anything mixing in `CodegenDispatchFallback`.
+on argument type or on a config: `round` (float, double and negative-scale decimal dispatch; integral and other decimal inputs
+run in Rust), `lower` / `upper` (dispatch by default), and anything mixing in `CodegenDispatchFallback`.
 
 A query carries a single mode, so a query that mixes both mechanisms has to be split. That split
 is usually worth doing on its own: it forces you to say which argument takes which path.
@@ -342,10 +459,11 @@ SELECT concat_ws(',', 'hello', 'world')
 
 **Note on constant folding:** Normally Spark constant-folds all-literal expressions during
 planning, so Comet would never see them. However, `CometSqlFileTestSuite` automatically
-disables constant folding (by excluding `ConstantFolding` from the optimizer rules), so
-all-literal queries are evaluated by Comet's native engine. This means you can use the
-default `query` mode for all-literal cases and they will be tested natively just like
-column-based queries.
+disables constant folding (by excluding `ConstantFolding` from the optimizer rules), so that
+rule does not remove all-literal expressions before Comet sees them. Other optimizer rules, such
+as `NullPropagation`, and Comet's own plan-time literal handling can still remove them, so an
+all-literal query is not guaranteed to exercise the expression in Comet. `ConstantFolding:
+enabled` opts out of the default exclusion for fixtures that deliberately test folded literals.
 
 #### Cover edge cases
 
@@ -360,8 +478,9 @@ common ones include:
 - **Signed zero** -- Spark parses a bare `-0.0` as `decimal(1,1)`, which has no signed
   zero, so coercion to `float`/`double` yields `+0.0`. `CAST(-0.0 AS DOUBLE)` and
   `CAST(-0.0 AS FLOAT)` have the same problem because the cast source is still the
-  decimal literal. Use `double('-0.0')` or `float('-0.0')` (equivalently
-  `CAST('-0.0' AS DOUBLE)`). Spark's array comparator also treats `+0.0` and `-0.0` as
+  decimal literal. Use the double literal `-0.0D`, `CAST(-0.0D AS FLOAT)` for a float,
+  or `double('-0.0')` / `float('-0.0')` (equivalently `CAST('-0.0' AS DOUBLE)`), all of
+  which keep the sign. Spark's array comparator also treats `+0.0` and `-0.0` as
   equal, so `sort_array(...)` is not a unique projection when both signs are present
   (the SQL test comparator distinguishes the bits). Prefer a sign-aware form such as
   `sort_array(transform(arr, x -> cast(x AS string)))`. A `query tolerance=...` check

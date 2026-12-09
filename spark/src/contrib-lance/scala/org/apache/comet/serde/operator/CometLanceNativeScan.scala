@@ -82,7 +82,6 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
       scan.runtimeFilters,
       scan,
       SerializedPlan(None),
-      descriptor.scanId,
       descriptor)
     scan.logicalLink.foreach(exec.setLogicalLink)
     exec

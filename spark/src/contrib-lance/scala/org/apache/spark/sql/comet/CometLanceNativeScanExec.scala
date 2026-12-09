@@ -21,7 +21,6 @@ package org.apache.spark.sql.comet
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.{Partition, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
@@ -41,7 +40,6 @@ case class CometLanceNativeScanExec(
     runtimeFilters: Seq[Expression],
     @transient originalPlan: BatchScanExec,
     override val serializedPlanOpt: SerializedPlan,
-    override val sourceKey: String,
     lanceDescriptor: LanceNativeScanDescriptor)
     extends CometLeafExec
     with CometScanWithPlanData {
@@ -49,6 +47,9 @@ case class CometLanceNativeScanExec(
   override val supportsColumnar: Boolean = true
 
   override val nodeName: String = "CometLanceNativeScan"
+
+  override def sourceKey: String =
+    PlanDataInjector.withPlanId(lanceDescriptor.scanId, nativeOp.getPlanId)
 
   @transient private lazy val serializedPartitionData: (Array[Byte], Array[Array[Byte]]) =
     CometLanceNativeScan.serializePartitions(lanceDescriptor)
@@ -58,7 +59,7 @@ case class CometLanceNativeScanExec(
   override def perPartitionData: Array[Array[Byte]] = serializedPartitionData._2
 
   override lazy val outputPartitioning: Partitioning =
-    UnknownPartitioning(perPartitionData.length)
+    UnknownPartitioning(lanceDescriptor.splits.length)
 
   override lazy val outputOrdering: Seq[SortOrder] = Nil
 
@@ -69,19 +70,15 @@ case class CometLanceNativeScanExec(
       sparkContext,
       inputRDDs = Seq.empty,
       commonByKey = Map(sourceKey -> commonData),
-      perPartitionByKey = Map(sourceKey -> perPartitionData),
+      perPartitionByKey = Map(sourceKey -> PartitionPlanData.wrap(perPartitionData)),
       serializedPlan = serializedPlan,
       planFingerprint = PlanDataInjector.planFingerprint(serializedPlan),
       defaultNumPartitions = perPartitionData.length,
       numOutputCols = output.length,
       nativeMetrics = nativeMetrics,
-      subqueries = Seq.empty) {
-      override def compute(split: Partition, context: TaskContext): Iterator[ColumnarBatch] = {
-        val res = super.compute(split, context)
-        Option(context).foreach(nativeMetrics.reportScanInputMetrics)
-        res
-      }
-    }
+      subqueries = Seq.empty,
+      outputTypes = output.map(_.dataType),
+      reportScanInputMetrics = true)
   }
 
   override def convertBlock(): CometLanceNativeScanExec = {
@@ -97,7 +94,6 @@ case class CometLanceNativeScanExec(
       runtimeFilters,
       originalPlan,
       newSerializedPlan,
-      sourceKey,
       lanceDescriptor)
   }
 
@@ -110,7 +106,6 @@ case class CometLanceNativeScanExec(
         output),
       null,
       SerializedPlan(None),
-      sourceKey,
       lanceDescriptor)
   }
 

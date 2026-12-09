@@ -36,7 +36,7 @@ class LancePlanDataInjector extends PlanDataInjector {
       !lanceScan(op).hasPartition
 
   override def getKey(op: Operator): Option[String] =
-    Some(lanceScan(op).getCommon.getScanId)
+    Some(PlanDataInjector.withPlanId(lanceScan(op).getCommon.getScanId, op.getPlanId))
 
   override def prepareCommon(commonBytes: Array[Byte]): Prepared =
     OperatorOuterClass.LanceScanCommon.parseFrom(commonBytes)

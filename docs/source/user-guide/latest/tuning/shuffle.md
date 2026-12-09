@@ -29,8 +29,9 @@ spark.comet.shuffle.enabled=true
 ```
 
 `spark.shuffle.manager` is a Spark static configuration which cannot be changed at runtime.
-It must be set before the Spark context is created. You can enable or disable Comet shuffle
-at runtime by setting `spark.comet.shuffle.enabled` to `true` or `false`.
+It must be set before the Spark context is created, except that on Spark 4.0 and later `CometPlugin`
+sets it to `CometShuffleManager` if the application leaves it unset. You can enable or disable
+Comet shuffle at runtime by setting `spark.comet.shuffle.enabled` to `true` or `false`.
 Once it is disabled, the configured shuffle manager handles ordinary Spark shuffle dependencies
 without Comet's shuffle implementation.
 
@@ -45,7 +46,7 @@ back to Spark for shuffle operations.
 
 ### Native Shuffle
 
-Comet provides a fully native shuffle implementation, which generally provides the best performance. Native shuffle
+Comet provides a native shuffle implementation, which generally provides the best performance. Native shuffle
 supports `HashPartitioning`, `RangePartitioning`, and `SinglePartition`, plus `RoundRobinPartitioning` when enabled
 (see [Round-Robin Partitioning](../compatibility/operators.md#round-robin-partitioning)). Range partitioning keys must be
 scalar types. Hash partitioning keys must be scalar types unless
@@ -53,37 +54,74 @@ scalar types. Hash partitioning keys must be scalar types unless
 and later) map keys. That setting is disabled by default until the performance of the nested hashing paths has been
 measured. Columns that are not partitioning keys may contain complex types like maps, structs, and arrays.
 
+### Batching shuffle inputs to broadcast
+
+The experimental `spark.comet.exec.broadcastExchange.producerCoalesce.enabled` setting combines small
+local native shuffle batches before broadcast serialization. It is disabled by default. It
+can reduce Arrow export, serialization, and driver assembly work when a broadcast build reads
+many small shuffle blocks.
+
+The broadcast must read directly from a local Comet native shuffle, including an AQE shuffle
+read, and have only INT, BIGINT, BOOLEAN, STRING, or BINARY columns. Grouping preserves the
+selected shuffle partitions and row order. Large batches pass through without a merge copy.
+
+Reader buffers are outside Spark's execution memory pool. The contributor guide describes the
+[grouping limits and memory lifetime](../../../contributor-guide/memory_management.md).
+
 ### Columnar (JVM) Shuffle
 
 Comet Columnar shuffle is JVM-based and supports `HashPartitioning`, `RoundRobinPartitioning`, `RangePartitioning`, and
 `SinglePartition`. This shuffle implementation supports complex data types as partitioning keys.
 
 By default, Comet will convert a Spark `ShuffleExchangeExec` to columnar shuffle even when the shuffle's child is a
-non-Comet (Spark) plan. The benefit is that the next query stage can start as native Comet execution, since the
+non-Comet (Spark) plan. The benefit is that the next query stage can start in the Comet pipeline, since the
 shuffle output is already in Arrow format. The cost is a row to columnar conversion at the shuffle boundary on the
 write side. To restrict columnar shuffle to cases where the child is already a Comet plan, set
 `spark.comet.shuffle.convertFromSparkPlan.enabled=false`. Shuffles whose child is a Spark plan will then be left
-as native Spark shuffles, which avoids the row to columnar conversion but means the downstream stage will also start
+as Spark's built-in shuffles, which avoids the row to columnar conversion but means the downstream stage will also start
 on Spark.
+
+Setting `spark.comet.convert.shuffleInput.enabled=true` makes such a shuffle use native shuffle instead. Comet
+converts the child's rows to Arrow, as the `spark.comet.convert.*` settings do for Spark scans, and shuffles the
+batches in Rust. With hash partitioning that is usually faster than columnar shuffle, while with range partitioning
+the two come out about even. This applies only where native shuffle supports the partitioning and Comet can convert
+all of the child's columns, which rules out calendar intervals. A shuffle that hashes a string or a value computed
+from a string stays on columnar shuffle, so that it partitions rows as Spark does. The converted batches are allocated
+on the JVM outside Comet's memory pools. The setting is disabled by default.
 
 ### Automatic Revert to Spark Shuffle
 
-When a Comet columnar shuffle ends up between a partial and a final aggregate that Comet could not convert (both
-remain Spark `HashAggregateExec` or `ObjectHashAggregateExec` operators), Comet reverts it to Spark's built-in shuffle.
+When a Comet columnar shuffle, or a native shuffle over rows that `spark.comet.convert.shuffleInput.enabled` converted,
+ends up between a partial and a final aggregate that Comet could not convert (both remain Spark `HashAggregateExec`,
+`ObjectHashAggregateExec` or `SortAggregateExec` operators), Comet reverts it to Spark's built-in shuffle.
 Keeping columnar shuffle between the two row-based aggregates would add `row -> Arrow -> shuffle -> Arrow -> row`
-conversions with no Comet consumer on either side to benefit from columnar output. Other shuffles between non-Comet
-operators are not reverted.
+conversions with no Comet consumer on either side to benefit from columnar output. The final aggregate has to read the
+shuffle directly, which a `SortAggregateExec` with grouping keys does not: it reads the shuffle through a sort, so that
+shuffle is not reverted. Other shuffles between non-Comet operators are not reverted either.
 
 This shifts the affected shuffles from Comet's off-heap memory pool back to the JVM execution memory pool. Clusters
 tuned for a small JVM heap may see `ExternalSorter` spills on queries where this revert fires. Shuffle I/O may also
 grow marginally because Spark's row-based serializer generally compresses less well than Comet's Arrow IPC format.
 
-Each revert is logged at `INFO` level on the driver as `Reverting Comet columnar shuffle to Spark shuffle between
-<parent> and <child>`, which lets you correlate any unexpected behavior with this optimization.
+Each revert is logged at `INFO` level on the driver as `Reverting Comet shuffle to Spark shuffle between <parent>
+and <child>`, which lets you correlate any unexpected behavior with this optimization.
 
 This optimization is enabled by default and can be disabled by setting
-`spark.comet.shuffle.revertRedundantColumnar.enabled=false`, in which case Comet will keep the columnar shuffle
+`spark.comet.shuffle.revertRedundantColumnar.enabled=false`, in which case Comet will keep its shuffle
 even when both of those aggregates run on Spark.
+
+## Native Shuffle Writer Memory
+
+The native shuffle writer buffers a task's output in memory and spills it to disk. By default
+(`spark.comet.shuffle.native.maxBufferBytes=0`) it spills only when the memory pool denies an allocation, so it holds
+as much of the task's share of the off-heap pool as it can get. That can leave a sort or an aggregation in the same
+task without memory, and the large buffers it frees at the end of the task can stay resident in the Rust allocator,
+adding to the executor's memory footprint.
+
+Setting `spark.comet.shuffle.native.maxBufferBytes` makes the writer spill whenever it has buffered that many bytes.
+The limit applies to each task's writer, so it does not grow with the size of the executor. A value such as `256m`
+keeps the writer's footprint small at the cost of more spills and a slightly larger shuffle. Much smaller values write
+small shuffle blocks, which slows down the stage that reads them.
 
 ## Shuffle Compression
 
@@ -93,7 +131,16 @@ both Comet's native shuffle and the JVM columnar shuffle writer. Supported value
 useful when shuffle I/O or network bandwidth is the bottleneck. When ZSTD is selected, the level is
 controlled by `spark.comet.shuffle.compression.zstd.level` (default `1`).
 
+With zstd, Comet also stores the offsets of string, binary, array and map columns as lengths before
+compressing each shuffle block. Lengths compress much better than offsets: in our measurements, shuffle
+files with such columns were 10% to 40% smaller, and zstd was no slower. This applies to native shuffle
+and to JVM shuffle blocks without dictionary-encoded columns. A JVM shuffle block in which
+`spark.comet.shuffle.jvm.preferDictionary.ratio` dictionary-encodes a column keeps the offsets of all
+its columns, and Celeborn shuffle blocks keep theirs too.
+`spark.comet.shuffle.compression.offsetsAsLengths.enabled` turns this off. LZ4 and snappy shuffle blocks
+are written as before.
+
 `spark.shuffle.compress=false` disables compression for Comet's native shuffle only. It has no effect on
 the JVM columnar shuffle writer, which always compresses spill files with the codec above. Disabling
-compression on the native path may result in faster shuffle times in certain environments, such as
-single-node setups with fast NVMe drives, at the expense of increased disk space usage.
+compression on the native shuffle path may result in faster shuffle times in certain environments,
+such as single-node setups with fast NVMe drives, at the expense of increased disk space usage.
