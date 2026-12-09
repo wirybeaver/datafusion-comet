@@ -122,3 +122,8 @@ case class CometLanceNativeScanExec(
   override def hashCode(): Int =
     Objects.hash(sourceKey, output.asJava, runtimeFilters, serializedPlanOpt)
 }
+
+object CometLanceNativeScanExec {
+  def sessionCacheScope(scan: BatchScanExec, catalogName: String): String =
+    s"${scan.session.sessionUUID}:$catalogName"
+}

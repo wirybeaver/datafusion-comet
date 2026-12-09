@@ -43,14 +43,26 @@ use lance_index::scalar::{
     FullTextSearchQuery,
 };
 
-// Spark tasks open the dataset separately. Retain one scan's index and metadata
-// caches across task waves, and keep different snapshots and credentials isolated.
+// Only the most recently used dataset keeps an executor-owned session.
 static LAST_SCAN: Mutex<Option<(LanceScanCommon, Arc<Session>)>> = Mutex::new(None);
+
+fn shares_session(previous: &LanceScanCommon, next: &LanceScanCommon) -> bool {
+    match (&previous.session_cache_scope, &next.session_cache_scope) {
+        (Some(a), Some(b)) => {
+            a == b
+                && previous.dataset_uri == next.dataset_uri
+                && previous.resolved_version == next.resolved_version
+                && previous.storage_options == next.storage_options
+        }
+        // Older drivers did not identify a cache scope. Keep their reuse within one scan.
+        _ => previous == next,
+    }
+}
 
 fn scan_session(common: &LanceScanCommon) -> Arc<Session> {
     let mut last = LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((key, session)) = &*last {
-        if key == common {
+        if shares_session(key, common) {
             return Arc::clone(session);
         }
     }
@@ -264,18 +276,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_reuse_respects_storage_options_and_executor_shutdown() {
-        let mut common = LanceScanCommon::default();
-        let first = scan_session(&common);
-        assert!(Arc::ptr_eq(&first, &scan_session(&common)));
+    fn session_reuse_respects_scope_snapshot_credentials_and_shutdown() {
+        let mut scan = LanceScanCommon {
+            session_cache_scope: Some("session-a:catalog".into()),
+            scan_id: "first".into(),
+            dataset_uri: "/table".into(),
+            resolved_version: 1,
+            ..Default::default()
+        };
+        let first = scan_session(&scan);
+        scan.scan_id = "next".into();
+        scan.filter_sql = Some("id > 0".into());
+        assert!(Arc::ptr_eq(&first, &scan_session(&scan)));
 
-        common
-            .storage_options
+        let mut changed = scan.clone();
+        changed.session_cache_scope = Some("session-b:catalog".into());
+        assert!(!shares_session(&scan, &changed));
+        changed = scan.clone();
+        changed.dataset_uri = "/other".into();
+        assert!(!shares_session(&scan, &changed));
+        changed = scan.clone();
+        changed.resolved_version += 1;
+        assert!(!shares_session(&scan, &changed));
+        scan.storage_options
             .insert("endpoint".into(), "other".into());
-        let next = scan_session(&common);
+        let next = scan_session(&scan);
         assert!(!Arc::ptr_eq(&first, &next));
         clear_scan_session();
-        assert!(!Arc::ptr_eq(&next, &scan_session(&common)));
+        assert!(!Arc::ptr_eq(&next, &scan_session(&scan)));
         clear_scan_session();
+    }
+
+    #[test]
+    fn legacy_plans_keep_per_scan_sessions() {
+        let a = LanceScanCommon::default();
+        let mut b = a.clone();
+        assert!(shares_session(&a, &b));
+        b.scan_id = "other".into();
+        assert!(!shares_session(&a, &b));
+        b.session_cache_scope = Some("session:catalog".into());
+        assert!(!shares_session(&a, &b));
     }
 }

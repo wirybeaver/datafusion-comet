@@ -17,15 +17,16 @@
 # under the License.
 
 diff --git a/native/proto/src/proto/operator.proto b/native/proto/src/proto/operator.proto
-index 33ea904..224b2f9 100644
+index 33ea904..f468f74 100644
 --- a/native/proto/src/proto/operator.proto
 +++ b/native/proto/src/proto/operator.proto
-@@ -485,11 +485,36 @@ message LanceScanCommon {
+@@ -485,11 +485,37 @@ message LanceScanCommon {
    optional int64 offset = 10;
    uint32 batch_size = 11;
    uint32 descriptor_version = 12;
 +  optional bool use_scalar_index = 13;
 +  optional LanceTextMatch text_match = 14;
++  optional string session_cache_scope = 15;
 +}
 +
 +message LanceTextMatch {
