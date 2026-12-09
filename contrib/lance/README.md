@@ -17,21 +17,34 @@ specific language governing permissions and limitations
 under the License.
 -->
 
-# Native Lance reads (experimental)
+# Lance scan bundle
 
-Build the Spark module with the `contrib-lance` Maven profile and the native library with
-the `contrib-lance` Cargo feature. Supply the released Lance Spark connector for the same
-Spark/Scala profile. The ordinary scan uses the connector's planned partitions and a
-pinned main-branch snapshot. Runtime filters, credential refresh, grouped partitions,
-special projections and unsupported pushdowns keep the connector's own reader.
+Build the Spark 4.1 bundle with `contrib/lance/build-bundle.sh` (JDK 17, Maven wrapper,
+Rust, protoc and unzip). Pass `--debug` for a development build. The script checks out
+the full Comet revision in `COMET_REV` in a temporary directory, applies the bundle's
+patches, and compiles the driver and native library together. The output jar under
+`contrib/lance/target/` contains the platform's `libcomet`.
+
+Use this jar as the Comet plugin, alongside the released Lance Spark connector. Spark
+discovers the bundled Lance provider through its service registration. The provider
+reads the pinned snapshot and fragments from the connector's planned partitions.
+The isolated build copies `reader/` over the planner stub in the pinned checkout
+and uses `contrib/lance/Cargo.lock` as that checkout's workspace lockfile.
+`cargo build --locked` enforces the bundle's dependency versions.
+
+To reproduce a bundle, check out its release commit, which selects the driver sources,
+patches and Comet pin together. A change to Comet main does not advance the pin.
+The artifact name includes the Comet pin, bundle source tree ID, platform and build profile.
+For a compatibility update, advance the pin in the bundle, refresh its patches and lockfile,
+and verify the packaged reader before releasing the new combination. The standard native
+workspace does not depend on the bundle reader.
 
 ## Local Spark parity check
 
 The smoke test uses Spark 4.1, Scala 2.13, Lance Spark 0.9.0, and Python packages
-`pyspark`, `pylance` and `pyarrow`. Set `COMET_JAR` to the packaged Comet jar,
-`LANCE_JAR` to the Lance Spark bundle, and `COMET_LIB_DIR` to the directory containing
-the feature-enabled native library. The JVM reference and native scan run against the
-same dataset. The test checks the physical scan node as well as its results.
+`pyspark`, `pylance` and `pyarrow`. Set `COMET_JAR` to the generated Lance-enabled Comet jar and
+`LANCE_JAR` to the Lance Spark connector jar. The JVM reference and native scan run
+against the same dataset. The test checks the physical scan node as well as its results.
 
 The opt-in Comet jar and Lance must use one Arrow Java allocator namespace for the C
 Data Interface. Put the opt-in Comet jar ahead of the Lance bundle for Arrow, and
@@ -42,7 +55,7 @@ Supply the same classpath on the driver and executors.
 spark_jackson=$(find "$SPARK_HOME/jars" -name '*jackson*.jar' | paste -sd: -)
 scan_cp="$spark_jackson:$COMET_JAR:$LANCE_JAR"
 spark-submit --master 'local[2]' --jars "$COMET_JAR,$LANCE_JAR" \
-  --driver-class-path "$scan_cp" --driver-library-path "$COMET_LIB_DIR" \
+  --driver-class-path "$scan_cp" \
   --conf "spark.executor.extraClassPath=$scan_cp" \
   --conf spark.plugins=org.apache.spark.CometPlugin \
   --conf spark.memory.offHeap.enabled=true --conf spark.memory.offHeap.size=1g \
