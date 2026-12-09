@@ -19,6 +19,8 @@
 
 package org.apache.spark.sql.comet
 
+import java.util.Objects
+
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.rdd.RDD
@@ -27,8 +29,6 @@ import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, UnknownPartitioning}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.vectorized.ColumnarBatch
-
-import com.google.common.base.Objects
 
 import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.operator.CometLanceNativeScan
@@ -120,5 +120,5 @@ case class CometLanceNativeScanExec(
   }
 
   override def hashCode(): Int =
-    Objects.hashCode(sourceKey, output.asJava, runtimeFilters, serializedPlanOpt)
+    Objects.hash(sourceKey, output.asJava, runtimeFilters, serializedPlanOpt)
 }

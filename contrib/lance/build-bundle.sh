@@ -50,10 +50,12 @@ if [[ $(git rev-parse "$tag^{commit}") != "$COMET_REV" ]]; then
   exit 1
 fi
 git checkout -q --detach "$COMET_REV"
+shopt -s nullglob
 for patch in "$bundle"/patches/*.patch; do
   git apply "$patch"
 done
-cp -R "$bundle/spark" spark/src/contrib-lance
+cp "$bundle/pom.xml" contrib/lance/
+cp -R "$bundle/spark" contrib/lance/spark
 cp -R "$bundle/reader/." contrib/lance/native/
 cp "$bundle/Cargo.lock" native/Cargo.lock
 
@@ -67,16 +69,11 @@ case "$(uname -s)" in
   Linux) lib=libcomet.so ;;
   *) echo "Unsupported native bundle platform: $(uname -s)" >&2; exit 1 ;;
 esac
-./mvnw -B package -Pspark-4.1,contrib-lance -Djni.dir="$jni" -Dmaven.test.skip=true
-jars=(spark/target/comet-spark-spark4.1_2.13-*.jar)
-for jar in "${jars[@]}"; do
-  case "$jar" in *-sources.jar|*-javadoc.jar|*-tests.jar) continue ;; esac
-  entry=$(unzip -Z1 "$jar" | awk -v lib="$lib" '$0 ~ "^org/apache/comet/[^/]+/[^/]+/" lib "$" {print}')
-  unzip -p "$jar" "$entry" | cmp - "$jni/$lib"
-  artifact="$out/comet-lance-spark4.1_2.13-$BUNDLE_VERSION-comet-$COMET_RELEASE-$bundle_id-$(uname -s)-$(uname -m)-$profile.jar"
-  mv "$jar" "$artifact"
-  echo "Built $artifact"
-  exit 0
-done
-echo "Could not find the packaged Comet jar" >&2
-exit 1
+./mvnw -B -f contrib/lance/pom.xml package -Pspark-4.1 -Drevision="$BUNDLE_VERSION" \
+  '-Dcomet.arrow.relocation.exclude=org/apache/arrow/**' -Djni.dir="$jni" -Dmaven.test.skip=true
+jar="contrib/lance/spark/target/comet-lance-spark4.1_2.13-$BUNDLE_VERSION.jar"
+entry=$(unzip -Z1 "$jar" | awk -v lib="$lib" '$0 ~ "^org/apache/comet/[^/]+/[^/]+/" lib "$" {print}')
+unzip -p "$jar" "$entry" | cmp - "$jni/$lib"
+artifact="$out/comet-lance-spark4.1_2.13-$BUNDLE_VERSION-comet-$COMET_RELEASE-$bundle_id-$(uname -s)-$(uname -m)-$profile.jar"
+mv "$jar" "$artifact"
+echo "Built $artifact"

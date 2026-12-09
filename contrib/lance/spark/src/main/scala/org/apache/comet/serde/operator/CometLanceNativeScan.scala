@@ -68,7 +68,9 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
 
   def readPlan(scan: BatchScanExec): Either[String, LancePlan] = {
     val inputs = scan.inputPartitions
-    if (inputs.isEmpty) return Left("expected nonempty Lance partitions")
+    if (inputs.isEmpty) {
+      return Left("expected nonempty Lance partitions")
+    }
     inputs.head match {
       case _: LanceDistributedSearchInputPartition =>
         return vectorPlan(scan, inputs.map(_.asInstanceOf[LanceDistributedSearchInputPartition]))
@@ -80,13 +82,16 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
     // LanceScan creates every partition from the same pinned options and pushdowns.
     val first = partitions.head
     val opts = first.getReadOptions
-    if (first.getPushedAggregation.isPresent || first.getTopNSortOrders.isPresent)
+    if (first.getPushedAggregation.isPresent || first.getTopNSortOrders.isPresent) {
       return Left("unsupported Lance pushdown")
+    }
     val synthetic = if (opts.getFullTextQuery == null) Set.empty[String] else Set("_score")
-    if (schema.isEmpty || !schema.fields.forall(supportedColumn(_, synthetic)))
+    if (schema.isEmpty || !schema.fields.forall(supportedColumn(_, synthetic))) {
       return Left("unsupported Lance projection")
-    if (!canOpen(opts, first.getNamespaceImpl))
+    }
+    if (!canOpen(opts, first.getNamespaceImpl)) {
       return Left("unsupported Lance snapshot or credentials")
+    }
 
     val common = commonData(scan, first.getScanId, opts, first.getInitialStorageOptions)
     opts.getFullTextQuery match {
@@ -145,8 +150,9 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
     val first = partitions.head.getQuery
     val opts = first.getReadOptions
     if (!canOpen(opts, first.getNamespaceImpl) ||
-      !scan.scan.readSchema().fields.forall(supportedColumn(_, Set("_rowid", "_distance"))))
+      !scan.scan.readSchema().fields.forall(supportedColumn(_, Set("_rowid", "_distance")))) {
       return Left("unsupported Lance vector search snapshot, credentials or schema")
+    }
     if (first.getLowerBound != null || first.getUpperBound != null) {
       return Left("unsupported Lance vector distance bounds")
     }
