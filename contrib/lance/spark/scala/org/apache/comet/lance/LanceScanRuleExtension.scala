@@ -46,10 +46,10 @@ class LanceScanRuleExtension extends CometScanContrib with Logging {
   }
 
   private def tryCreateNativeScan(scanExec: BatchScanExec): Option[SparkPlan] = {
-    if (!CometConf.COMET_LANCE_NATIVE_ENABLED.get(scanExec.conf)) {
+    if (!LanceScanConf.enabled.get(scanExec.conf)) {
       withFallbackReason(
         scanExec,
-        s"Native Lance scan disabled because ${CometConf.COMET_LANCE_NATIVE_ENABLED.key} " +
+        s"Native Lance scan disabled because ${LanceScanConf.enabled.key} " +
           "is not enabled")
       return None
     }

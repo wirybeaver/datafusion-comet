@@ -260,8 +260,4 @@ class CometScanRuleSuite extends CometTestBase {
     assert(!DataTypeSupport.hasCaseInsensitiveDuplicateFieldNames(distinct))
   }
 
-  test("Lance native scan config defaults to disabled") {
-    assert(!CometConf.COMET_LANCE_NATIVE_ENABLED.get())
-  }
-
 }

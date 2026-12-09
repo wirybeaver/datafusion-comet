@@ -29,8 +29,8 @@ import org.lance.spark.LanceRuntime
 import org.lance.spark.read.LanceInputPartition
 import org.lance.spark.utils.BlobUtils
 
-import org.apache.comet.{CometConf, ConfigEntry}
-import org.apache.comet.lance.LanceScanExec
+import org.apache.comet.ConfigEntry
+import org.apache.comet.lance.{LanceScanConf, LanceScanExec}
 import org.apache.comet.serde.{CometOperatorSerde, Compatible, OperatorOuterClass, SupportLevel}
 import org.apache.comet.serde.OperatorOuterClass.Operator
 
@@ -96,7 +96,7 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
   }
 
   override def enabledConfig: Option[ConfigEntry[Boolean]] =
-    Some(CometConf.COMET_LANCE_NATIVE_ENABLED)
+    Some(LanceScanConf.enabled)
 
   override def getSupportLevel(operator: LanceScanExec): SupportLevel = Compatible()
 
