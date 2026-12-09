@@ -47,11 +47,32 @@ def check(spark, path):
     assert len(meta.collect()) == 13
 
 
+def check_topk(spark, root):
+    table = pa.table(
+        {"id": [7, 6, 4, 2, 8, 9, 1, 3], "score": [1, 0, 0, 0, 1, 1, 0, 0]}
+    )
+    for fragment_rows in (8, 4):
+        path = root / f"topk-{fragment_rows}.lance"
+        lance.write_dataset(table, path, max_rows_per_file=fragment_rows, max_rows_per_group=4)
+        source = spark.read.format("lance").option("topN_push_down", "false").load(str(path))
+        source.createOrReplaceTempView("topk_input")
+        query = spark.sql("""
+            SELECT id FROM (
+              SELECT id FROM topk_input ORDER BY score, id DESC LIMIT 3 OFFSET 1
+            ) selected ORDER BY id
+        """)
+        assert [r.id for r in query.collect()] == [2, 3, 4]
+        plan = query._jdf.queryExecution().executedPlan().toString()
+        assert "CometLanceNativeScan" in plan, plan
+        assert ("CometTakeOrderedAndProjectExec" in plan) == (fragment_rows == 4), plan
+
+
 if __name__ == "__main__":
     spark = SparkSession.builder.getOrCreate()
     try:
         with tempfile.TemporaryDirectory() as tmp:
             check(spark, Path(tmp) / "events.lance")
+            check_topk(spark, Path(tmp))
         print("Lance native scan parity passed")
     finally:
         spark.stop()

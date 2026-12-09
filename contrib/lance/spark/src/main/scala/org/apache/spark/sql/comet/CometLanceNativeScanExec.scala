@@ -26,7 +26,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
-import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, UnknownPartitioning}
+import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, SinglePartition, UnknownPartitioning}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -57,7 +57,8 @@ case class CometLanceNativeScanExec(
     CometLanceNativeScan.serializePartitions(lanceDescriptor)
 
   override lazy val outputPartitioning: Partitioning =
-    UnknownPartitioning(lanceDescriptor.partitions.length)
+    if (lanceDescriptor.partitions.length == 1) SinglePartition
+    else UnknownPartitioning(lanceDescriptor.partitions.length)
 
   override lazy val outputOrdering: Seq[SortOrder] = Nil
 

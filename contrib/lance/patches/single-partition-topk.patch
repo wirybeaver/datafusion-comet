@@ -1,0 +1,87 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+diff --git a/spark/src/main/scala/org/apache/spark/sql/comet/CometTakeOrderedAndProjectExec.scala b/spark/src/main/scala/org/apache/spark/sql/comet/CometTakeOrderedAndProjectExec.scala
+index f9597ca04..355830927 100644
+--- a/spark/src/main/scala/org/apache/spark/sql/comet/CometTakeOrderedAndProjectExec.scala
++++ b/spark/src/main/scala/org/apache/spark/sql/comet/CometTakeOrderedAndProjectExec.scala
+@@ -23,11 +23,12 @@ import org.apache.spark.TaskContext
+ import org.apache.spark.rdd.{ParallelCollectionRDD, RDD}
+ import org.apache.spark.serializer.Serializer
+ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, NamedExpression, SortOrder}
++import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
+ import org.apache.spark.sql.catalyst.util.truncatedString
+ import org.apache.spark.sql.comet.execution.arrow.CometArrowStream
+ import org.apache.spark.sql.comet.execution.shuffle.{CometShuffledBatchRDD, CometShuffleExchangeExec}
+ import org.apache.spark.sql.comet.util.{Utils => CometUtils}
+-import org.apache.spark.sql.execution.{SparkPlan, TakeOrderedAndProjectExec, UnaryExecNode, UnsafeRowSerializer}
++import org.apache.spark.sql.execution.{ProjectExec, SparkPlan, TakeOrderedAndProjectExec, UnaryExecNode, UnsafeRowSerializer}
+ import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics, SQLShuffleReadMetricsReporter, SQLShuffleWriteMetricsReporter}
+ import org.apache.spark.sql.vectorized.ColumnarBatch
+
+@@ -69,6 +70,42 @@ object CometTakeOrderedAndProjectExec extends CometSink[TakeOrderedAndProjectExe
+   override def createExec(
+       nativeOp: OperatorOuterClass.Operator,
+       op: TakeOrderedAndProjectExec): CometNativeExec = {
++    op.child match {
++      case scan: CometLeafExec if scan.outputPartitioning == SinglePartition && op.limit > 0 =>
++        val fused = for {
++          sort <- withSharedSubexpressions(Seq.empty) {
++            CometExecUtils.getTopKNativePlan(scan.output, op.sortOrder, scan, op.limit, op.offset)
++          }
++          selection = op.copy(projectList = scan.output)
++          sorted = sort.toBuilder.setPlanId(selection.id).setChildren(0, scan.nativeOp).build()
++          projection <- withSharedSubexpressions(op.projectList) {
++            CometExecUtils.getProjectionNativePlan(op.projectList, scan.output, sorted)
++          }
++        } yield {
++          val child = CometSortExec(
++            sorted,
++            selection,
++            scan.output,
++            op.sortOrder,
++            op.sortOrder,
++            scan,
++            SerializedPlan(None))
++          CometProjectExec(
++            projection.toBuilder.setPlanId(op.id).build(),
++            ProjectExec(op.projectList, selection),
++            op.output,
++            op.projectList,
++            child,
++            SerializedPlan(None))
++        }
++        fused.getOrElse(separateTopK(nativeOp, op))
++      case _ => separateTopK(nativeOp, op)
++    }
++  }
++
++  private def separateTopK(
++      nativeOp: OperatorOuterClass.Operator,
++      op: TakeOrderedAndProjectExec): CometNativeExec =
+     CometSinkPlaceHolder(
+       nativeOp,
+       op,
+@@ -80,7 +117,6 @@ object CometTakeOrderedAndProjectExec extends CometSink[TakeOrderedAndProjectExe
+         op.sortOrder,
+         op.projectList,
+         CometLocalTopKExec.create(op).getOrElse(op.child)))
+-  }
+ }
+
+ /**
