@@ -27,7 +27,7 @@ if [[ $# != 0 ]]; then echo "Usage: $0 [--debug]" >&2; exit 2; fi
 
 bundle=$(cd "$(dirname "$0")" && pwd)
 repo=$(git -C "$bundle" rev-parse --show-toplevel)
-rev=$(tail -n 1 "$bundle/COMET_REV")
+source "$bundle/versions.env"
 out="$bundle/target"
 bundle_id=$(git -C "$repo" rev-parse --short=12 HEAD:contrib/lance)
 if [[ -n $(git -C "$repo" status --porcelain -- contrib/lance) ]]; then bundle_id+=-dirty; fi
@@ -41,11 +41,15 @@ trap 'rm -rf "$stage"' EXIT
 
 git clone -q --shared --no-checkout -- "$repo" "$stage/comet"
 cd "$stage/comet"
-if ! git cat-file -e "$rev^{commit}" 2>/dev/null; then
-  git fetch --no-tags https://github.com/apache/datafusion-comet.git "$rev"
+tag="refs/tags/$COMET_RELEASE"
+if ! git show-ref --verify --quiet "$tag"; then
+  git fetch --no-tags https://github.com/apache/datafusion-comet.git "$tag:$tag"
 fi
-git checkout -q --detach "$rev"
-[[ $(git rev-parse HEAD) == "$rev" ]]
+if [[ $(git rev-parse "$tag^{commit}") != "$COMET_REV" ]]; then
+  echo "Comet tag $COMET_RELEASE does not resolve to pinned commit $COMET_REV" >&2
+  exit 1
+fi
+git checkout -q --detach "$COMET_REV"
 for patch in "$bundle"/patches/*.patch; do
   git apply "$patch"
 done
@@ -69,7 +73,7 @@ for jar in "${jars[@]}"; do
   case "$jar" in *-sources.jar|*-javadoc.jar|*-tests.jar) continue ;; esac
   entry=$(unzip -Z1 "$jar" | awk -v lib="$lib" '$0 ~ "^org/apache/comet/[^/]+/[^/]+/" lib "$" {print}')
   unzip -p "$jar" "$entry" | cmp - "$jni/$lib"
-  artifact="$out/comet-lance-spark4.1_2.13-${rev:0:12}-$bundle_id-$(uname -s)-$(uname -m)-$profile.jar"
+  artifact="$out/comet-lance-spark4.1_2.13-$BUNDLE_VERSION-comet-$COMET_RELEASE-$bundle_id-$(uname -s)-$(uname -m)-$profile.jar"
   mv "$jar" "$artifact"
   echo "Built $artifact"
   exit 0

@@ -19,9 +19,11 @@ under the License.
 
 # Lance scan bundle
 
+Lance bundle 0.1.0 targets Apache Comet 1.2.0.
+
 Build the Spark 4.1 bundle with `contrib/lance/build-bundle.sh` (JDK 17, Maven wrapper,
 Rust, protoc and unzip). Pass `--debug` for a development build. The script checks out
-the full Comet revision in `COMET_REV` in a temporary directory, applies the bundle's
+the official release tag in `versions.env` in a temporary directory, verifies its commit, applies the bundle's
 patches, and compiles the driver and native library together. The output jar under
 `contrib/lance/target/` contains the platform's `libcomet`.
 
@@ -34,8 +36,8 @@ and uses `contrib/lance/Cargo.lock` as that checkout's workspace lockfile.
 
 To reproduce a bundle, check out its release commit, which selects the driver sources,
 patches and Comet pin together. A change to Comet main does not advance the pin.
-The artifact name includes the Comet pin, bundle source tree ID, platform and build profile.
-For a compatibility update, advance the pin in the bundle, refresh its patches and lockfile,
+The artifact name includes the bundle version, Comet release, bundle source tree ID, platform and build profile.
+For a compatibility update, update the release tag and its expected commit in the bundle, refresh its patches and lockfile,
 and verify the packaged reader before releasing the new combination. The standard native
 workspace does not depend on the bundle reader.
 
@@ -57,6 +59,7 @@ scan_cp="$spark_jackson:$COMET_JAR:$LANCE_JAR"
 spark-submit --master 'local[2]' --jars "$COMET_JAR,$LANCE_JAR" \
   --driver-class-path "$scan_cp" \
   --conf "spark.executor.extraClassPath=$scan_cp" \
+  --conf spark.shuffle.manager=org.apache.spark.sql.comet.execution.shuffle.CometShuffleManager \
   --conf spark.plugins=org.apache.spark.CometPlugin \
   --conf spark.memory.offHeap.enabled=true --conf spark.memory.offHeap.size=1g \
   --conf spark.comet.nativeLoadRequired=true --conf spark.sql.adaptive.enabled=false \
