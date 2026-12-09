@@ -41,10 +41,7 @@ class LancePlanDataInjector extends PlanDataInjector {
   override def prepareCommon(commonBytes: Array[Byte]): Prepared =
     OperatorOuterClass.LanceScanCommon.parseFrom(commonBytes)
 
-  override def inject(
-      op: Operator,
-      common: Prepared,
-      partitionBytes: Array[Byte]): Operator = {
+  override def inject(op: Operator, common: Prepared, partitionBytes: Array[Byte]): Operator = {
     val partitionOnly = OperatorOuterClass.LanceScan.parseFrom(partitionBytes)
 
     val scanBuilder = lanceScan(op).toBuilder

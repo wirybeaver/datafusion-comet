@@ -24,8 +24,15 @@ Lance bundle 0.1.0 targets Apache Comet 1.2.0.
 Build the Spark 4.1 bundle with `contrib/lance/build-bundle.sh` (JDK 17, Maven wrapper,
 Rust, protoc and unzip). Pass `--debug` for a development build. The script checks out
 the official release tag in `versions.env` in a temporary directory, verifies its commit, applies the bundle's
-patches, and compiles the driver and native library together. The output jar under
+patches, then builds Comet and the separate driver module in one Maven reactor after compiling the native library. The output jar under
 `contrib/lance/target/` contains the platform's `libcomet`.
+
+The driver's sources, service registrations and provided Lance dependencies belong to
+`contrib/lance/spark/pom.xml`. The bundle build passes
+`-Dcomet.arrow.relocation.exclude=org/apache/arrow/**` when packaging Comet.
+The small `patches/arrow-relocation-exclude.patch` supplies that property for Comet 1.2.0.
+Remove the patch when the pinned release includes the property proposed in
+[Comet #7901](https://github.com/apache/datafusion-comet/pull/7901).
 
 Use this jar as the Comet plugin, alongside the released Lance Spark connector. Spark
 discovers the bundled Lance provider through its service registration. The provider

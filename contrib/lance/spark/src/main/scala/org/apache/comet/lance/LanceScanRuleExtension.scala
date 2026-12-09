@@ -31,7 +31,8 @@ import org.apache.comet.serde.operator.CometLanceNativeScan
 /**
  * `CometScanContrib` implementation for Lance V2 scans.
  *
- * The class is loaded through `ServiceLoader` from the optional contrib-lance profile. The connector is provided by the Spark application.
+ * The class is loaded through `ServiceLoader` from the optional contrib-lance profile. The
+ * connector is provided by the Spark application.
  */
 class LanceScanRuleExtension extends CometScanContrib with Logging {
 
