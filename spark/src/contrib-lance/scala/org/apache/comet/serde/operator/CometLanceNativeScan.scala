@@ -21,13 +21,15 @@ package org.apache.comet.serde.operator
 
 import scala.jdk.CollectionConverters._
 
+import org.lance.ipc.FullTextQuery
+import org.lance.spark.{LanceRuntime, LanceSparkReadOptions}
+import org.lance.spark.read.LanceInputPartition
+import org.lance.spark.search.LanceDistributedSearchInputPartition
+import org.lance.spark.utils.BlobUtils
+
 import org.apache.spark.sql.comet.{CometLanceNativeScanExec, CometNativeExec, SerializedPlan}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, StructField}
-
-import org.lance.spark.LanceRuntime
-import org.lance.spark.read.LanceInputPartition
-import org.lance.spark.utils.BlobUtils
 
 import org.apache.comet.{CometConf, ConfigEntry}
 import org.apache.comet.lance.LanceScanExec
@@ -38,61 +40,139 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
 
   val LanceScanTypeUrl = "type.googleapis.com/comet.contrib.lance.LanceScan"
 
-  case class LancePlan(common: OperatorOuterClass.LanceScanCommon, fragments: Seq[Seq[Int]])
+  case class LancePlan(
+      common: OperatorOuterClass.LanceScanCommon,
+      partitions: Seq[OperatorOuterClass.LanceScanPartition])
 
   private val virtualColumns = Set(
-    "_fragid", "_rowid", "_rowaddr", "_score", "_row_created_at_version", "_row_last_updated_at_version")
+    "_fragid",
+    "_rowid",
+    "_rowaddr",
+    "_score",
+    "_row_created_at_version",
+    "_row_last_updated_at_version")
 
-  private def supportedColumn(field: StructField): Boolean = {
-    if (virtualColumns(field.name) || field.name.contains(".") ||
-        field.name.endsWith("__blob_pos") || field.name.endsWith("__blob_size") ||
-        BlobUtils.isBlobReadColumn(field)) {
+  private def supportedColumn(field: StructField, synthetic: Set[String]): Boolean = {
+    if ((virtualColumns(field.name) && !synthetic(field.name)) || field.name.contains(".") ||
+      field.name.endsWith("__blob_pos") || field.name.endsWith("__blob_size") ||
+      BlobUtils.isBlobReadColumn(field)) {
       return false
     }
     field.dataType match {
-      case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType |
-          DoubleType | StringType | BinaryType => true
+      case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType |
+          StringType | BinaryType =>
+        true
       case _ => false
     }
   }
 
   def readPlan(scan: BatchScanExec): Either[String, LancePlan] = {
-    val schema = scan.scan.readSchema()
-    if (schema.isEmpty || !schema.fields.forall(supportedColumn)) {
-      return Left("unsupported Lance projection")
-    }
-
     val inputs = scan.inputPartitions
-    if (inputs.isEmpty || !inputs.forall(_.isInstanceOf[LanceInputPartition])) {
-      return Left("expected ordinary Lance input partitions")
+    if (inputs.isEmpty) return Left("expected nonempty Lance partitions")
+    inputs.head match {
+      case _: LanceDistributedSearchInputPartition =>
+        return vectorPlan(scan, inputs.map(_.asInstanceOf[LanceDistributedSearchInputPartition]))
+      case _: LanceInputPartition =>
+      case _ => return Left("unsupported Lance input partition")
     }
+    val schema = scan.scan.readSchema()
     val partitions = inputs.map(_.asInstanceOf[LanceInputPartition])
     // LanceScan creates every partition from the same pinned options and pushdowns.
     val first = partitions.head
     val opts = first.getReadOptions
-    val ref = opts.getRef
-    if (ref == null || !ref.isMain || ref.getVersionNumber.isEmpty)
-      return Left("Lance scan requires a pinned main-branch snapshot")
-    if (first.getPushedAggregation.isPresent || first.getTopNSortOrders.isPresent ||
-        opts.getFullTextQuery != null || !opts.isUseScalarIndex)
-      return Left("unsupported Lance scan options")
-    if (first.getNamespaceImpl != null && opts.isExecutorCredentialRefresh &&
-        LanceRuntime.useNamespaceOnWorkers(first.getNamespaceImpl))
-      return Left("Lance scan requires executor credential refresh")
+    if (first.getPushedAggregation.isPresent || first.getTopNSortOrders.isPresent)
+      return Left("unsupported Lance pushdown")
+    val synthetic = if (opts.getFullTextQuery == null) Set.empty[String] else Set("_score")
+    if (schema.isEmpty || !schema.fields.forall(supportedColumn(_, synthetic)))
+      return Left("unsupported Lance projection")
+    if (!canOpen(opts, first.getNamespaceImpl))
+      return Left("unsupported Lance snapshot or credentials")
 
-    val common = OperatorOuterClass.LanceScanCommon.newBuilder()
-      .setScanId(first.getScanId)
-      .setDatasetUri(opts.getDatasetUri)
-      .setResolvedVersion(ref.getVersionNumber.get)
-      .setBatchSize(opts.getBatchSize)
-      .putAllStorageOptions(LanceRuntime.mergeStorageOptions(
-        opts.getStorageOptions, first.getInitialStorageOptions))
-      .addAllProjectedSchema(schema2Proto(schema.fields.toIndexedSeq).asJava)
+    val common = commonData(scan, first.getScanId, opts, first.getInitialStorageOptions)
+    opts.getFullTextQuery match {
+      case null =>
+      case q: FullTextQuery.MatchQuery if !q.getDocumentGranularity.isPresent =>
+        val text = OperatorOuterClass.LanceTextMatch
+          .newBuilder()
+          .setColumn(q.getColumn)
+          .setQuery(q.getQueryText)
+          .setBoost(q.getBoost)
+          .setMaxExpansions(q.getMaxExpansions)
+          .setPrefixLength(q.getPrefixLength)
+          .setMatchAllTerms(q.getOperator.name() == "AND")
+        q.getFuzziness.ifPresent(n => text.setFuzziness(n.intValue()))
+        common.setTextMatch(text)
+      case _ => return Left("unsupported Lance full-text query")
+    }
     first.getWhereCondition.ifPresent(sql => common.setFilterSql(sql))
     first.getLimit.ifPresent(n => common.setLimit(n.longValue()))
     first.getOffset.ifPresent(n => common.setOffset(n.longValue()))
-    Right(LancePlan(common.build(), partitions.map(_.getLanceSplit.getFragments.asScala
-      .iterator.map(_.intValue()).toVector)))
+    Right(
+      LancePlan(
+        common.build(),
+        partitions.map { p =>
+          OperatorOuterClass.LanceScanPartition
+            .newBuilder()
+            .setPartitionIndex(p.getPartitionId)
+            .addAllFragmentIds(p.getLanceSplit.getFragments)
+            .build()
+        }))
+  }
+
+  private def canOpen(opts: LanceSparkReadOptions, namespace: String): Boolean =
+    opts.getRef != null && opts.getRef.isMain && opts.getRef.getVersionNumber.isPresent &&
+      (namespace == null || !opts.isExecutorCredentialRefresh || !LanceRuntime
+        .useNamespaceOnWorkers(namespace))
+
+  private def commonData(
+      scan: BatchScanExec,
+      id: String,
+      opts: LanceSparkReadOptions,
+      initial: java.util.Map[String, String]): OperatorOuterClass.LanceScanCommon.Builder =
+    OperatorOuterClass.LanceScanCommon
+      .newBuilder()
+      .setScanId(id)
+      .setDatasetUri(opts.getDatasetUri)
+      .setResolvedVersion(opts.getRef.getVersionNumber.get)
+      .setBatchSize(opts.getBatchSize)
+      .setUseScalarIndex(opts.isUseScalarIndex)
+      .putAllStorageOptions(LanceRuntime.mergeStorageOptions(opts.getStorageOptions, initial))
+      .addAllProjectedSchema(schema2Proto(scan.scan.readSchema().fields.toIndexedSeq).asJava)
+
+  private def vectorPlan(
+      scan: BatchScanExec,
+      partitions: Seq[LanceDistributedSearchInputPartition]): Either[String, LancePlan] = {
+    val first = partitions.head.getQuery
+    val opts = first.getReadOptions
+    if (!canOpen(opts, first.getNamespaceImpl) ||
+      !scan.scan.readSchema().fields.forall(supportedColumn(_, Set("_rowid", "_distance"))))
+      return Left("unsupported Lance vector search snapshot, credentials or schema")
+    if (first.getLowerBound != null || first.getUpperBound != null) {
+      return Left("unsupported Lance vector distance bounds")
+    }
+    val common = commonData(scan, scan.id.toString, opts, first.getInitialStorageOptions)
+    Option(first.getFilter).foreach(common.setFilterSql)
+    val units = partitions.zipWithIndex.map { case (p, i) =>
+      val q = p.getQuery
+      val vector = OperatorOuterClass.LanceVectorSearch
+        .newBuilder()
+        .setColumn(q.getVectorColumn)
+        .addAllKey(q.getVector)
+        .setK(q.getK)
+        .setPrefilter(java.lang.Boolean.TRUE == q.getPrefilter)
+        .addAllIndexSegments(p.getIndexSegments.asScala.map(_.toString).asJava)
+      Option(q.getDistanceType).foreach(vector.setMetric)
+      Option(q.getNprobes).foreach(n => vector.setNprobes(n.intValue()))
+      Option(q.getEf).foreach(n => vector.setEf(n.intValue()))
+      Option(q.getRefineFactor).foreach(n => vector.setRefineFactor(n.intValue()))
+      OperatorOuterClass.LanceScanPartition
+        .newBuilder()
+        .setPartitionIndex(i)
+        .addAllFragmentIds(p.getFragmentIds)
+        .setVectorSearch(vector)
+        .build()
+    }
+    Right(LancePlan(common.build(), units))
   }
 
   override def enabledConfig: Option[ConfigEntry[Boolean]] =
@@ -133,10 +213,7 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
   }
 
   def serializePartitions(plan: LancePlan): Array[Array[Byte]] =
-    plan.fragments.iterator.zipWithIndex.map { case (ids, index) =>
-      val partition = OperatorOuterClass.LanceScanPartition.newBuilder()
-        .setPartitionIndex(index)
-        .addAllFragmentIds(ids.map(Int.box).asJava)
+    plan.partitions.iterator.map { partition =>
       OperatorOuterClass.LanceScan.newBuilder().setPartition(partition).build().toByteArray
     }.toArray
 }

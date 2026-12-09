@@ -1624,6 +1624,8 @@ dependencies = [
  "datafusion-comet-proto",
  "futures",
  "lance",
+ "lance-index",
+ "uuid",
 ]
 
 [[package]]

@@ -33,3 +33,5 @@ datafusion-comet-proto = { path = "../../../native/proto" }
 async-stream = "0.3"
 futures = "0.3"
 lance = { version = "=15.0.0", default-features = false, features = ["aws", "azure", "gcp"] }
+lance-index = "=15.0.0"
+uuid = "1"

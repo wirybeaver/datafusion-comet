@@ -31,14 +31,16 @@ import org.apache.comet.serde.operator.CometLanceNativeScan
 /**
  * `CometScanContrib` implementation for Lance V2 scans.
  *
- * The class is loaded through `ServiceLoader` from the optional contrib-lance profile. The connector is provided by the Spark application.
+ * The class is loaded through `ServiceLoader` from the optional contrib-lance profile. The
+ * connector is provided by the Spark application.
  */
 class LanceScanRuleExtension extends CometScanContrib with Logging {
 
-  private val LanceScanClassName = "org.lance.spark.read.LanceScan"
+  private val scanClasses =
+    Set("org.lance.spark.read.LanceScan", "org.lance.spark.search.LanceDistributedSearchScan")
 
   override def tryTransformV2(scanExec: BatchScanExec): Option[SparkPlan] = {
-    if (scanExec.scan.getClass.getName != LanceScanClassName) {
+    if (!scanClasses(scanExec.scan.getClass.getName)) {
       return None
     }
 

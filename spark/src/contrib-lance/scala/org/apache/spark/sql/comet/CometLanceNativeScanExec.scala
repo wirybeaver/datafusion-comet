@@ -57,7 +57,7 @@ case class CometLanceNativeScanExec(
     CometLanceNativeScan.serializePartitions(lanceDescriptor)
 
   override lazy val outputPartitioning: Partitioning =
-    UnknownPartitioning(lanceDescriptor.fragments.length)
+    UnknownPartitioning(lanceDescriptor.partitions.length)
 
   override lazy val outputOrdering: Seq[SortOrder] = Nil
 

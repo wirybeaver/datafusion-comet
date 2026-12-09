@@ -18,6 +18,7 @@
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
+use datafusion::arrow::array::Float32Array;
 use datafusion::arrow::{
     array::{ArrayRef, AsArray, RecordBatch},
     compute::cast,
@@ -32,9 +33,14 @@ use datafusion::physical_plan::{
     stream::RecordBatchStreamAdapter,
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
+use datafusion_comet_proto::spark_operator::LanceVectorSearch;
 use datafusion_comet_proto::spark_operator::{LanceScanCommon, LanceScanPartition};
 use futures::TryStreamExt;
-use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::{builder::DatasetBuilder, scanner::Scanner, Dataset};
+use lance_index::scalar::{
+    inverted::query::{MatchQuery, Operator},
+    FullTextSearchQuery,
+};
 
 pub fn plan_lance_scan(
     common: &LanceScanCommon,
@@ -49,14 +55,14 @@ pub fn plan_lance_scan(
     );
     Ok(Arc::new(LanceScanExec {
         common: common.clone(),
-        fragments: partition.fragment_ids.clone(),
+        partition: partition.clone(),
         properties: Arc::new(properties),
     }))
 }
 
 struct LanceScanExec {
     common: LanceScanCommon,
-    fragments: Vec<u32>,
+    partition: LanceScanPartition,
     properties: Arc<PlanProperties>,
 }
 
@@ -64,7 +70,7 @@ struct LanceScanExec {
 impl fmt::Debug for LanceScanExec {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("LanceScanExec")
-            .field("fragments", &self.fragments)
+            .field("fragments", &self.partition.fragment_ids)
             .finish()
     }
 }
@@ -74,13 +80,69 @@ impl DisplayAs for LanceScanExec {
         write!(
             f,
             "LanceScanExec: fragments={:?}, version={}",
-            self.fragments, self.common.resolved_version
+            self.partition.fragment_ids, self.common.resolved_version
         )
     }
 }
 
 fn lance_error(e: lance::Error) -> DataFusionError {
     DataFusionError::External(Box::new(e))
+}
+
+fn vector_scanner(
+    dataset: &Dataset,
+    query: &LanceVectorSearch,
+    fragments: &[u32],
+) -> Result<Scanner> {
+    let mut scanner = dataset.scan();
+    scanner
+        .nearest(
+            &query.column,
+            &Float32Array::from(query.key.clone()),
+            query.k as usize,
+        )
+        .map_err(lance_error)?;
+    if query.index_segments.is_empty() {
+        let scope = fragments
+            .iter()
+            .map(|id| {
+                dataset
+                    .get_fragment(*id as usize)
+                    .map(|f| f.metadata().clone())
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(format!("Lance search fragment {id} missing"))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        scanner
+            .with_fragments(scope)
+            .use_index(false)
+            .prefilter(true);
+    } else {
+        let segments = query
+            .index_segments
+            .iter()
+            .map(|s| uuid::Uuid::parse_str(s))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        scanner
+            .with_index_segments(segments)
+            .map_err(lance_error)?
+            .prefilter(query.prefilter);
+    }
+    if let Some(metric) = &query.metric {
+        scanner.distance_metric(metric.as_str().try_into()?);
+    }
+    if let Some(n) = query.nprobes {
+        scanner.nprobes(n as usize);
+    }
+    if let Some(n) = query.ef {
+        scanner.ef(n as usize);
+    }
+    if let Some(n) = query.refine_factor {
+        scanner.refine(n);
+    }
+    Ok(scanner)
 }
 
 impl ExecutionPlan for LanceScanExec {
@@ -112,7 +174,7 @@ impl ExecutionPlan for LanceScanExec {
 
     fn execute(&self, _: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let common = self.common.clone();
-        let ids = self.fragments.clone();
+        let partition = self.partition.clone();
         let schema = self.schema();
         let output = schema.clone();
         let batches = async_stream::try_stream! {
@@ -120,15 +182,34 @@ impl ExecutionPlan for LanceScanExec {
                 .with_version(common.resolved_version as u64)
                 .with_storage_options(common.storage_options)
                 .load().await.map_err(lance_error)?;
-            let columns: Vec<_> = schema.fields().iter().map(|f| f.name()).collect();
-            // Spark applies limit and offset separately to each fragment reader.
-            for id in ids {
-                let fragment = dataset.get_fragment(id as usize).ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "Lance fragment {id} missing at version {}", common.resolved_version
-                    ))
-                })?;
-                let mut scanner = fragment.scan();
+            let columns: Vec<_> = schema.fields().iter().map(|f| f.name())
+                .filter(|name| partition.vector_search.is_none() || !matches!(name.as_str(), "_distance" | "_rowid"))
+                .collect();
+            let scanners: Vec<_> = if let Some(vector) = &partition.vector_search {
+                let scanner = vector_scanner(&dataset, vector, &partition.fragment_ids)?;
+                vec![scanner]
+            } else {
+                partition.fragment_ids.iter().map(|id| dataset.get_fragment(*id as usize)
+                    .map(|f| f.scan()).ok_or_else(|| DataFusionError::Execution(format!(
+                        "Lance fragment {id} missing at version {}", common.resolved_version))))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            for mut scanner in scanners {
+                scanner.use_scalar_index(common.use_scalar_index.unwrap_or(true));
+                if let Some(text) = &common.text_match {
+                    let query = MatchQuery::new(text.query.clone())
+                        .with_column(Some(text.column.clone()))
+                        .with_boost(text.boost)
+                        .with_fuzziness(text.fuzziness)
+                        .with_max_expansions(text.max_expansions as usize)
+                        .with_prefix_length(text.prefix_length)
+                        .with_operator(if text.match_all_terms { Operator::And } else { Operator::Or });
+                    scanner.full_text_search(FullTextSearchQuery::new_query(query.into())).map_err(lance_error)?;
+                    scanner.prefilter(true).disable_scoring_autoprojection();
+                }
+                if partition.vector_search.is_some() && schema.field_with_name("_rowid").is_ok() {
+                    scanner.with_row_id();
+                }
                 scanner.project(&columns).map_err(lance_error)?;
                 scanner.batch_size(common.batch_size as usize);
                 if let Some(filter) = &common.filter_sql {

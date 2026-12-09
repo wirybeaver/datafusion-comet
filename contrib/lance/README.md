@@ -49,3 +49,21 @@ spark-submit --master 'local[2]' --jars "$COMET_JAR,$LANCE_JAR" \
   --conf spark.comet.nativeLoadRequired=true --conf spark.sql.adaptive.enabled=false \
   contrib/lance/tests/spark_scan.py
 ```
+
+## Index-aware scans
+
+With the search change enabled by the same Lance scan switch, the driver passes the
+connector's scalar-index setting and single-column full-text match options to Lance.
+For distributed vector search it preserves each index segment UUID or uncovered
+fragment, including per-task refinement. Spark performs the final global top-k.
+
+Run `contrib/lance/tests/spark_search.py` with the same Spark command and
+`pylance==14.0.3` for the index fixtures. It compares the released connector with
+Comet for a scalar filter, full-text results including scores, and vector top-k
+across an indexed segment and a fragment appended after index creation.
+
+Namespace-served hybrid queries retain their Spark reader. Their partitions identify
+tables and ranking parameters but do not carry a resolved dataset URI and pinned
+snapshot for each side. Native hybrid execution needs a contract for resolving both
+sides before combining their candidates with Lance Spark's reciprocal-rank fusion
+and tie-breaking rules.
