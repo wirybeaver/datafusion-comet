@@ -68,7 +68,7 @@ case class CometLanceNativeScanExec(
       sparkContext,
       inputRDDs = Seq.empty,
       commonByKey = Map(sourceKey -> commonData),
-      perPartitionByKey = Map(sourceKey -> PartitionPlanData.wrap(perPartitionData)),
+      perPartitionByKey = Map(sourceKey -> perPartitionData),
       serializedPlan = serializedPlan,
       planFingerprint = PlanDataInjector.planFingerprint(serializedPlan),
       defaultNumPartitions = perPartitionData.length,
