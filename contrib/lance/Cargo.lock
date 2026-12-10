@@ -1356,7 +1356,9 @@ dependencies = [
  "futures",
  "jni",
  "lance",
+ "lance-index",
  "prost",
+ "uuid",
 ]
 
 [[package]]

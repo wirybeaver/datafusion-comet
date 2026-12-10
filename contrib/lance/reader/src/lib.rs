@@ -24,7 +24,7 @@ use jni::sys::{jint, JavaVM, JNI_ERR, JNI_VERSION_1_8};
 
 static SCANS: &[NativeScanProvider] = &[NativeScanProvider {
     type_url: "type.googleapis.com/comet.contrib.lance.LanceScan",
-    capabilities: &["lance-reader"],
+    capabilities: &["lance-reader", "lance-search"],
     plan: planner::plan_lance_scan,
 }];
 
