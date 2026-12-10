@@ -483,6 +483,9 @@ message LanceScanCommon {
   optional bool use_scalar_index = 13;
   optional LanceTextMatch text_match = 14;
   optional LanceVectorSearch vector_search = 15;
+  optional string session_cache_scope = 16;
+  optional string index_cache_backend = 17;
+  optional string metadata_cache_backend = 18;
 }
 
 message LanceTextMatch {
