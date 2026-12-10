@@ -143,16 +143,24 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
       scan: BatchScanExec,
       id: String,
       opts: LanceSparkReadOptions,
-      initial: java.util.Map[String, String]): OperatorOuterClass.LanceScanCommon.Builder =
-    OperatorOuterClass.LanceScanCommon
+      initial: java.util.Map[String, String]): OperatorOuterClass.LanceScanCommon.Builder = {
+    val common = OperatorOuterClass.LanceScanCommon
       .newBuilder()
       .setScanId(id)
+      .setSessionCacheScope(CometLanceNativeScanExec.sessionCacheScope(
+        scan,
+        Option(opts.getCatalogName).getOrElse(LanceRuntime.DEFAULT_CATALOG)))
       .setDatasetUri(opts.getDatasetUri)
       .setResolvedVersion(opts.getRef.getVersionNumber.get)
       .setBatchSize(opts.getBatchSize)
       .setUseScalarIndex(opts.isUseScalarIndex)
       .putAllStorageOptions(LanceRuntime.mergeStorageOptions(opts.getStorageOptions, initial))
       .addAllProjectedSchema(schema2Proto(scan.scan.readSchema().fields.toIndexedSeq).asJava)
+
+    Option(opts.getIndexCacheBackend).foreach(common.setIndexCacheBackend)
+    Option(opts.getMetadataCacheBackend).foreach(common.setMetadataCacheBackend)
+    common
+  }
 
   private def vectorPlan(
       scan: BatchScanExec,
