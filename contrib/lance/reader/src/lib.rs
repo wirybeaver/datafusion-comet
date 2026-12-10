@@ -24,3 +24,9 @@ static LANCE_SCAN: NativeScanProvider = NativeScanProvider {
     type_url: "type.googleapis.com/comet.contrib.lance.LanceScan",
     plan: planner::plan_lance_scan,
 };
+
+#[linkme::distributed_slice(SCAN_PROVIDERS)]
+static LANCE_SEARCH_SCAN: NativeScanProvider = NativeScanProvider {
+    type_url: "type.googleapis.com/comet.contrib.lance.LanceSearchScan",
+    plan: planner::plan_lance_scan,
+};
