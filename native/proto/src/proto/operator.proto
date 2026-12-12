@@ -487,6 +487,7 @@ message LanceScanCommon {
   uint32 descriptor_version = 12;
   optional bool use_scalar_index = 13;
   optional LanceTextMatch text_match = 14;
+  optional string session_cache_scope = 15;
 }
 
 message LanceTextMatch {

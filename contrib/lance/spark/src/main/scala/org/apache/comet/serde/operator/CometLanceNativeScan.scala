@@ -142,6 +142,9 @@ object CometLanceNativeScan extends CometOperatorSerde[LanceScanExec] {
     OperatorOuterClass.LanceScanCommon
       .newBuilder()
       .setScanId(id)
+      .setSessionCacheScope(CometLanceNativeScanExec.sessionCacheScope(
+        scan,
+        Option(opts.getCatalogName).getOrElse(LanceRuntime.DEFAULT_CATALOG)))
       .setDatasetUri(opts.getDatasetUri)
       .setResolvedVersion(opts.getRef.getVersionNumber.get)
       .setBatchSize(opts.getBatchSize)
