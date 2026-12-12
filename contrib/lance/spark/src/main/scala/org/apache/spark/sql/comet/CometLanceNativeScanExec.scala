@@ -78,16 +78,6 @@ case class CometLanceNativeScanExec(
       reportScanInputMetrics = true)
   }
 
-  override def convertBlock(): CometLanceNativeScanExec = {
-    val newSerializedPlan = if (serializedPlanOpt.isEmpty) {
-      SerializedPlan(Some(CometExec.serializeNativePlan(nativeOp)))
-    } else {
-      serializedPlanOpt
-    }
-
-    CometLanceNativeScanExec(nativeOp, output, originalPlan, newSerializedPlan, lanceDescriptor)
-  }
-
   override protected def doCanonicalize(): CometLanceNativeScanExec = {
     CometLanceNativeScanExec(
       nativeOp,

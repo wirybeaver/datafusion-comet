@@ -19,13 +19,19 @@ under the License.
 
 # Lance scan driver
 
-Build the driver on JDK 17 with `./mvnw -Pspark-4.1,lance package -DskipTests`.
-The driver jar uses the Comet plugin and the Lance Spark 0.9.0 connector on the
-Spark classpath. Set `spark.comet.scan.lanceNative.enabled=true` to offer
-eligible scans to a native library that advertises the `lance-reader` capability.
-With stock Comet, Lance Spark reads the original input partitions.
+This Spark driver plugin translates the input partitions planned by Lance Spark 0.9.0
+into a Comet scan plan. A standard Comet build produces a native library
+(`libcomet`) without the Lance Rust reader. With that library, Lance Spark reads
+the partitions even if `spark.comet.scan.lanceNative.enabled=true`. When the loaded
+library advertises `lance-reader`, enabling the setting lets Comet read eligible scans.
 
-## Released reader bundle
+Build the standalone driver on JDK 17 with `./mvnw -Pspark-4.1,lance package -DskipTests`.
+The resulting `comet-contrib-lance-spark4.1_2.13-1.3.0-SNAPSHOT.jar` contains the
+driver classes and service registrations. Spark supplies Comet and Lance Spark on
+the classpath. CI builds and tests this module against Comet main. Loading the JAR
+alongside standard Comet also lets us verify fallback to the Lance Spark reader.
+
+## Reader bundle for Comet 1.2.0
 
 Run `contrib/lance/build-bundle.sh` with JDK 17, Rust and protoc. The bundle
 build verifies Comet 1.2.0 against its pinned source commit, then builds its own
@@ -36,9 +42,19 @@ Lance Spark 0.9.0 on both driver and executors. The output is
 It contains the native library for the build platform. Both debug and release
 builds write to this path.
 
-The release adapter supplies the 1.2.0 partition-data interface and advertises
-`lance-reader` in the native library. The Arrow relocation backport lets Lance JNI
-and Comet share the Arrow Java allocator namespace. It can be dropped when the
+Each build copies `contrib/lance/spark/src` and its POM from this checkout into a
+temporary checkout of Comet 1.2.0. [The release patch](patches/release-reader.patch)
+sets the Maven parent to 1.2.0 and adapts the call to `CometExecRDD`. On main the
+driver calls `PartitionPlanData.wrap(perPartitionData)`. Comet 1.2.0 takes the
+partition byte arrays directly. The patch also makes the bundled `libcomet`
+advertise `lance-reader`. If any patch fails to apply, the build stops.
+
+CI compiles the driver against main and tests fallback when the reader is absent.
+After updating the driver, rebuild the bundle and run the Spark job below to
+check the patched driver and Rust reader together.
+
+The Arrow relocation backport lets Lance JNI and Comet share the Arrow Java
+allocator namespace. It can be dropped when the
 pinned release includes [#7901](https://github.com/apache/datafusion-comet/pull/7901).
 
 ## Local Spark parity check
@@ -66,8 +82,8 @@ spark-submit --master 'local[2]' --jars "$COMET_JAR,$LANCE_JAR" \
   contrib/lance/tests/spark_scan.py
 ```
 
-To verify fallback with stock Comet, use the stock Comet jar, the thin Lance
-driver jar and the connector jar. Put Spark's Jackson jars first and the Lance
-connector ahead of stock Comet on the Java classpath. Run the same smoke test
+To verify fallback, use the Comet JAR and standalone driver JAR built from main
+alongside the connector JAR. Put Spark's Jackson JARs first and the Lance
+connector ahead of Comet on the Java classpath. Run the same smoke test
 with `--stock-driver` to check that an enabled scan uses the connector and
 reports the missing reader capability.
