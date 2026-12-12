@@ -36,10 +36,11 @@ import org.apache.comet.serde.operator.CometLanceNativeScan
  */
 class LanceScanRuleExtension extends CometScanContrib with Logging {
 
-  private val LanceScanClassName = "org.lance.spark.read.LanceScan"
+  private val scanClasses =
+    Set("org.lance.spark.read.LanceScan", "org.lance.spark.search.LanceDistributedSearchScan")
 
   override def tryTransformV2(scanExec: BatchScanExec): Option[SparkPlan] = {
-    if (scanExec.scan.getClass.getName != LanceScanClassName) {
+    if (!scanClasses(scanExec.scan.getClass.getName)) {
       return None
     }
 
