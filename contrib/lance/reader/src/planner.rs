@@ -16,7 +16,7 @@
 // under the License.
 
 use std::fmt::{self, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use datafusion::arrow::array::Float32Array;
 use datafusion::arrow::{
@@ -38,10 +38,70 @@ use datafusion_comet_proto::spark_operator::{LanceScanCommon, LanceScanPartition
 use futures::TryStreamExt;
 use lance::dataset::{builder::DatasetBuilder, scanner::Scanner, Dataset};
 use lance::io::RecordBatchStream;
+use lance::session::{CacheSpec, Session};
 use lance_index::scalar::{
     inverted::query::{MatchQuery, Operator},
     FullTextSearchQuery,
 };
+
+// Only the most recently used dataset keeps an executor-owned session.
+static LAST_SCAN: Mutex<Option<(LanceScanCommon, Arc<Session>)>> = Mutex::new(None);
+
+fn shares_session(previous: &LanceScanCommon, next: &LanceScanCommon) -> bool {
+    match (&previous.session_cache_scope, &next.session_cache_scope) {
+        (Some(a), Some(b)) => {
+            a == b
+                && previous.dataset_uri == next.dataset_uri
+                && previous.resolved_version == next.resolved_version
+                && previous.storage_options == next.storage_options
+                && previous.index_cache_backend == next.index_cache_backend
+                && previous.metadata_cache_backend == next.metadata_cache_backend
+        }
+        // Older drivers did not identify a cache scope. Keep their reuse within one scan.
+        _ => previous == next,
+    }
+}
+
+// Match LanceRuntime: catalog backend, then executor backend, then size in bytes.
+fn cache_spec(backend: Option<&str>, tier: &str) -> Result<CacheSpec> {
+    let env_backend = std::env::var(format!("LANCE_{tier}_CACHE_BACKEND")).ok();
+    if let Some(uri) = [backend, env_backend.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|uri| !uri.is_empty())
+    {
+        return lance::cache::build_from_uri(uri)
+            .map(CacheSpec::Backend)
+            .map_err(lance_error);
+    }
+    Ok(std::env::var(format!("LANCE_{tier}_CACHE_SIZE"))
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(CacheSpec::Default, CacheSpec::Size))
+}
+
+fn scan_session(common: &LanceScanCommon) -> Result<Arc<Session>> {
+    let mut last = LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((key, session)) = &*last {
+        if shares_session(key, common) {
+            return Ok(Arc::clone(session));
+        }
+    }
+    let session = Arc::new(Session::with_cache_backends(
+        cache_spec(common.index_cache_backend.as_deref(), "INDEX")?,
+        cache_spec(common.metadata_cache_backend.as_deref(), "METADATA")?,
+        Default::default(),
+    ));
+    let previous = last.replace((common.clone(), Arc::clone(&session)));
+    drop(last);
+    drop(previous);
+    Ok(session)
+}
+
+pub fn clear_scan_session() {
+    LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
 
 pub fn plan_lance_scan(
     common: &LanceScanCommon,
@@ -181,6 +241,7 @@ impl ExecutionPlan for LanceScanExec {
         let output = schema.clone();
         let batches = async_stream::try_stream! {
             let dataset = DatasetBuilder::from_uri(&common.dataset_uri)
+                .with_session(scan_session(&common)?)
                 .with_version(common.resolved_version as u64)
                 .with_storage_options(common.storage_options)
                 .load().await.map_err(lance_error)?;
@@ -248,5 +309,33 @@ impl ExecutionPlan for LanceScanExec {
             }
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(output, batches)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_reuse_stops_at_credential_change_or_shutdown() -> Result<()> {
+        let mut scan = LanceScanCommon {
+            session_cache_scope: Some("session-a:catalog".into()),
+            dataset_uri: "/table".into(),
+            resolved_version: 1,
+            ..Default::default()
+        };
+        let first = scan_session(&scan)?;
+        scan.scan_id = "next".into();
+        scan.filter_sql = Some("id > 0".into());
+        assert!(Arc::ptr_eq(&first, &scan_session(&scan)?));
+
+        scan.storage_options
+            .insert("token".into(), "rotated".into());
+        let next = scan_session(&scan)?;
+        assert!(!Arc::ptr_eq(&first, &next));
+        clear_scan_session();
+        assert!(!Arc::ptr_eq(&next, &scan_session(&scan)?));
+        clear_scan_session();
+        Ok(())
     }
 }
