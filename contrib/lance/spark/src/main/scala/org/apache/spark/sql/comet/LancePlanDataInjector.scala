@@ -40,8 +40,13 @@ class LancePlanDataInjector extends PlanDataInjector {
   override def getKey(op: Operator): Option[String] =
     Some(PlanDataInjector.withPlanId(lanceScan(op).getCommon.getScanId, op.getPlanId))
 
-  override def prepareCommon(commonBytes: Array[Byte]): Prepared =
-    OperatorOuterClass.LanceScanCommon.parseFrom(commonBytes)
+  override def prepareCommon(commonBytes: Array[Byte]): Prepared = {
+    val common = OperatorOuterClass.LanceScanCommon.parseFrom(commonBytes)
+    require(
+      CometLanceNativeScan.supportsSearchOptions(common),
+      "The executor libcomet lacks lance-search. Use the same bundle on all nodes.")
+    common
+  }
 
   override def inject(op: Operator, common: Prepared, partitionBytes: Array[Byte]): Operator = {
     val partitionOnly = OperatorOuterClass.LanceScan.parseFrom(partitionBytes)
