@@ -65,6 +65,15 @@ The Arrow relocation backport lets Lance JNI and Comet share the Arrow Java
 allocator namespace. It can be dropped when the
 pinned release includes [#7901](https://github.com/apache/datafusion-comet/pull/7901).
 
+## Executor cache
+
+Each executor reuses its last Lance session for the same Spark session, catalog,
+dataset URI, snapshot, storage options and cache backends. A catalog backend
+takes precedence over the executor's `LANCE_INDEX_CACHE_BACKEND` or
+`LANCE_METADATA_CACHE_BACKEND`. Without a backend, `LANCE_INDEX_CACHE_SIZE` and
+`LANCE_METADATA_CACHE_SIZE` set the corresponding cache budgets in bytes.
+Spark releases the cached session when Comet shuts down its runtime.
+
 ## Local Spark parity check
 
 The smoke test uses Spark 4.1, Scala 2.13, Lance Spark 0.9.0, and Python packages
