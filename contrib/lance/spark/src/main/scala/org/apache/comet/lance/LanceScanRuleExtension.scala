@@ -37,12 +37,11 @@ class LanceScanRuleExtension extends CometNativeScanContrib {
 
   override protected def enabledConfig: ConfigEntry[Boolean] = LanceScanConf.enabled
 
+  private val scanClasses =
+    Set("org.lance.spark.read.LanceScan", "org.lance.spark.search.LanceDistributedSearchScan")
+
   override protected def scanTypeUrl(scan: BatchScanExec): Option[String] =
-    if (scan.scan.getClass.getName == "org.lance.spark.read.LanceScan") {
-      Some(CometLanceNativeScan.LanceScanTypeUrl)
-    } else {
-      None
-    }
+    Option.when(scanClasses(scan.scan.getClass.getName))(CometLanceNativeScan.typeUrl(scan))
 
   override protected def transform(scanExec: BatchScanExec): SparkPlan = {
     if (scanExec.runtimeFilters.nonEmpty) {

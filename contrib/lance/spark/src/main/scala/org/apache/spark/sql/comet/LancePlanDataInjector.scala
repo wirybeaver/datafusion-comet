@@ -30,7 +30,9 @@ class LancePlanDataInjector extends PlanDataInjector {
   override val opStructCase: Operator.OpStructCase = Operator.OpStructCase.CONTRIB_SCAN
 
   override def canInject(op: Operator): Boolean = {
-    if (op.getContribScan.getTypeUrl != CometLanceNativeScan.LanceScanTypeUrl) {
+    val url = op.getContribScan.getTypeUrl
+    if (url != CometLanceNativeScan.LanceScanTypeUrl &&
+      url != CometLanceNativeScan.LanceSearchTypeUrl) {
       return false
     }
     val scan = lanceScan(op)
